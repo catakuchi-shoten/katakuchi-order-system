@@ -369,6 +369,43 @@ async function deleteStockIn(id) {
   if (!data || data.length === 0) throw new Error('削除できませんでした(権限設定が反映されていない可能性があります)');
 }
 
+// ---- RSL(楽天の倉庫)への出荷記録 ----
+
+async function fetchRslShipments() {
+  assertClient();
+  const { data, error } = await sb
+    .from('rsl_shipments')
+    .select('*')
+    .order('shipped_on', { ascending: false })
+    .order('created_at', { ascending: false });
+  if (error) throw error;
+  return data || [];
+}
+
+async function saveRslShipment({ id, shippedOn, items, trackingNo, note }) {
+  assertClient();
+  const row = { shipped_on: shippedOn, items, tracking_no: trackingNo || '', note: note || '' };
+  if (id) {
+    const { data, error } = await sb
+      .from('rsl_shipments')
+      .update({ ...row, updated_at: new Date().toISOString() })
+      .eq('id', id)
+      .select();
+    if (error) throw error;
+    if (!data || data.length === 0) throw new Error('更新できませんでした(すでに削除されている可能性があります)');
+    return;
+  }
+  const { error } = await sb.from('rsl_shipments').insert(row);
+  if (error) throw error;
+}
+
+async function deleteRslShipment(id) {
+  assertClient();
+  const { data, error } = await sb.from('rsl_shipments').delete().eq('id', id).select();
+  if (error) throw error;
+  if (!data || data.length === 0) throw new Error('削除できませんでした(権限設定が反映されていない可能性があります)');
+}
+
 // ---- 牡蠣の冷凍・生の振り分け(受注ごと・サイズごと) ----
 
 async function fetchOysterAllocationsRange(from, to) {

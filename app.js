@@ -786,6 +786,7 @@ async function route() {
   const isStockAudit = params.get('stock_audit') === '1';
   const isAdminMenu = params.get('admin') === '1';
   const isWholesaleMaster = params.get('wholesale_master') === '1';
+  const isRsl = params.get('rsl') === '1';
   try {
     await loadWholesaleCustomers();
   } catch (e) {
@@ -808,6 +809,7 @@ async function route() {
   if (isParent) return renderParentOrderPage();
   if (isStockAudit) return renderStockAuditPage();
   if (isStock) return renderStockPage();
+  if (isRsl) return renderRslPage();
   if (storeSlug) return renderOrderPage(storeSlug);
   if (shopSlug === 'custom') return renderCustomAggregatePage();
   if (shopSlug) return renderAdminPage(shopSlug);
@@ -892,6 +894,12 @@ function renderAdminMenuPage() {
         <h2>卸先</h2>
         <ul class="home-links">
           <li><a href="?wholesale_master=1&ref=admin">卸先・商品の登録(新しい取引先・商品の追加、変更)</a></li>
+        </ul>
+      </div>
+      <div class="card">
+        <h2>RSL(楽天の倉庫)</h2>
+        <ul class="home-links">
+          <li><a href="?rsl=1&ref=admin">RSL出荷記録(送った日・商品・佐川の問い合わせ番号)</a></li>
         </ul>
       </div>
       <div class="card">
@@ -5437,6 +5445,326 @@ function printDeliverySlip(storeName, date, content) {
   win.document.close();
   win.focus();
   win.print();
+}
+
+
+// ---- RSL(楽天スーパーロジスティクス)への出荷記録 ----
+// ?rsl=1 … 送った日・商品と袋数・佐川の問い合わせ番号を記録し、一覧と商品ごとの合計を見る。
+// 1回の発送(問い合わせ番号1つ)を1件として記録し、商品が複数あっても1件にまとめる。
+// RSLに送る商品が増えたら、ここに足す(JANコードで記録するので、名前を変えても過去の記録は崩れない)。
+const RSL_PRODUCTS = [
+  { jan: '4580495080481', name: '玉生地130g×10個', ballsPerBag: 10 },
+  { jan: '4580495080504', name: '玉生地150g×10個', ballsPerBag: 10 },
+  { jan: '4580495080528', name: '玉生地180g×10個', ballsPerBag: 10 },
+  { jan: '4580495080702', name: '玉生地200g×10個', ballsPerBag: 10 },
+];
+
+function rslProduct(jan) {
+  return RSL_PRODUCTS.find((p) => p.jan === jan) || { jan, name: `JAN ${jan}`, ballsPerBag: 0 };
+}
+
+function rslSagawaUrl(no) {
+  return `https://k2k.sagawa-exp.co.jp/p/web/okurijosearch.do?okurijoNo=${encodeURIComponent(no)}`;
+}
+
+function rslFormatTracking(no) {
+  return /^\d{12}$/.test(no) ? `${no.slice(0, 4)}-${no.slice(4, 8)}-${no.slice(8)}` : no;
+}
+
+function rslItemsText(items) {
+  return (items || []).map((it) => `${rslProduct(it.jan).name} ${it.bags}袋`).join('、');
+}
+
+function rslBalls(items) {
+  return (items || []).reduce((sum, it) => sum + it.bags * rslProduct(it.jan).ballsPerBag, 0);
+}
+
+async function renderRslPage() {
+  app.innerHTML = `
+    <div class="page">
+      <h1>RSL出荷記録</h1>
+      ${adminBackLinkHtml()}
+      <p class="hint">RSL(楽天の倉庫)へ送った荷物の記録です。1回の発送(佐川の問い合わせ番号1つ)ごとに1件記録します。商品が何種類あっても1件にまとめて入れてください。</p>
+      <div class="card" id="rslFormCard">
+        <h2 id="rslFormTitle">出荷を記録する</h2>
+        <p id="rslEditBanner" class="form-edit-banner" style="display:none;"></p>
+        <div class="field">
+          <label for="rslDate">送った日</label>
+          <input type="date" id="rslDate" value="${todayStr()}">
+        </div>
+        <div class="field">
+          <label>送った商品(袋数)</label>
+          <table class="cal-list-table rsl-items-table">
+            <thead><tr><th>商品</th><th>袋数</th><th>玉の数</th></tr></thead>
+            <tbody>${RSL_PRODUCTS.map(
+              (p) => `
+              <tr>
+                <td>${escapeHtml(p.name)}<br><span class="hint">JAN ${p.jan}</span></td>
+                <td><input type="number" class="rsl-bags" data-jan="${p.jan}" min="0" step="1" inputmode="numeric" placeholder="0" style="width:5em;"></td>
+                <td class="rsl-balls" data-jan="${p.jan}">0個</td>
+              </tr>`
+            ).join('')}</tbody>
+          </table>
+        </div>
+        <div class="field">
+          <label for="rslTracking">佐川の問い合わせ番号(12けた)</label>
+          <input type="text" id="rslTracking" inputmode="numeric" autocomplete="off" placeholder="例) 123456789012(ハイフンなしでOK)">
+        </div>
+        <div class="field">
+          <label for="rslNote">メモ(任意)</label>
+          <input type="text" id="rslNote" autocomplete="off" placeholder="例) 12/2着・午前中指定">
+        </div>
+        <button id="rslSubmitBtn" class="primary">記録する</button>
+        <button id="rslCancelBtn" type="button" class="btn-plain" style="display:none;">直すのをやめる</button>
+        <p id="rslMsg" class="msg"></p>
+      </div>
+      <div class="card">
+        <h2>これまでの出荷</h2>
+        <div class="field">
+          <label for="rslMonth">表示する期間</label>
+          <select id="rslMonth"><option value="">すべて</option></select>
+        </div>
+        <div id="rslList"><p class="hint">読み込み中…</p></div>
+      </div>
+      <div class="card">
+        <h2>商品ごとの合計</h2>
+        <p class="hint" id="rslTotalsLabel"></p>
+        <div id="rslTotals"></div>
+        <button id="rslCsvBtn" type="button" class="btn-plain">Excelで開けるファイル(CSV)をダウンロード</button>
+      </div>
+    </div>`;
+
+  let shipments = [];
+  let editingId = null;
+  const msgEl = document.getElementById('rslMsg');
+  const monthEl = document.getElementById('rslMonth');
+
+  const setMsg = (text, kind) => {
+    msgEl.textContent = text;
+    msgEl.className = kind ? `msg msg-${kind}` : 'msg';
+  };
+
+  const bagInputs = () => [...document.querySelectorAll('.rsl-bags')];
+
+  const updateBalls = () => {
+    bagInputs().forEach((input) => {
+      const bags = Math.max(0, Math.floor(Number(input.value) || 0));
+      const cell = document.querySelector(`.rsl-balls[data-jan="${input.dataset.jan}"]`);
+      cell.textContent = `${bags * rslProduct(input.dataset.jan).ballsPerBag}個`;
+    });
+  };
+  bagInputs().forEach((input) => input.addEventListener('input', updateBalls));
+
+  const resetForm = () => {
+    editingId = null;
+    document.getElementById('rslDate').value = todayStr();
+    bagInputs().forEach((input) => (input.value = ''));
+    document.getElementById('rslTracking').value = '';
+    document.getElementById('rslNote').value = '';
+    document.getElementById('rslFormTitle').textContent = '出荷を記録する';
+    document.getElementById('rslSubmitBtn').textContent = '記録する';
+    document.getElementById('rslCancelBtn').style.display = 'none';
+    document.getElementById('rslEditBanner').style.display = 'none';
+    updateBalls();
+  };
+
+  const startEdit = (row) => {
+    editingId = row.id;
+    document.getElementById('rslDate').value = row.shipped_on;
+    bagInputs().forEach((input) => {
+      const it = (row.items || []).find((x) => x.jan === input.dataset.jan);
+      input.value = it ? it.bags : '';
+    });
+    document.getElementById('rslTracking').value = row.tracking_no || '';
+    document.getElementById('rslNote').value = row.note || '';
+    document.getElementById('rslFormTitle').textContent = '記録を直す';
+    document.getElementById('rslSubmitBtn').textContent = 'この内容に直す';
+    document.getElementById('rslCancelBtn').style.display = '';
+    const banner = document.getElementById('rslEditBanner');
+    banner.textContent = `${formatDateJp(row.shipped_on)}に送った分を直しています。`;
+    banner.style.display = '';
+    updateBalls();
+    setMsg('', '');
+    document.getElementById('rslFormCard').scrollIntoView({ behavior: 'smooth' });
+  };
+
+  const filtered = () => (monthEl.value ? shipments.filter((r) => r.shipped_on.startsWith(monthEl.value)) : shipments);
+
+  const renderMonthOptions = () => {
+    const current = monthEl.value;
+    const months = [...new Set(shipments.map((r) => r.shipped_on.slice(0, 7)))].sort().reverse();
+    monthEl.innerHTML =
+      '<option value="">すべて</option>' +
+      months.map((m) => `<option value="${m}">${m.slice(0, 4)}年${Number(m.slice(5))}月</option>`).join('');
+    if (months.includes(current)) monthEl.value = current;
+  };
+
+  const renderList = () => {
+    const rows = filtered();
+    const listEl = document.getElementById('rslList');
+    if (rows.length === 0) {
+      listEl.innerHTML = '<p class="hint">まだ記録がありません。</p>';
+    } else {
+      listEl.innerHTML = `
+        <div style="overflow-x:auto;">
+        <table class="cal-list-table">
+          <thead><tr><th>送った日</th><th>商品</th><th>玉の数</th><th>佐川の問い合わせ番号</th><th>メモ</th><th></th></tr></thead>
+          <tbody>${rows
+            .map(
+              (r) => `
+            <tr>
+              <td style="white-space:nowrap;">${r.shipped_on.slice(0, 4)}/${formatDateJp(r.shipped_on)}</td>
+              <td>${(r.items || []).map((it) => `${escapeHtml(rslProduct(it.jan).name)} <b>${it.bags}袋</b>`).join('<br>')}</td>
+              <td style="white-space:nowrap;">${rslBalls(r.items)}個</td>
+              <td style="white-space:nowrap;">${
+                r.tracking_no
+                  ? `<a href="${rslSagawaUrl(r.tracking_no)}" target="_blank" rel="noopener">${escapeHtml(rslFormatTracking(r.tracking_no))}</a>`
+                  : '<span class="hint">未入力</span>'
+              }</td>
+              <td>${escapeHtml(r.note || '')}</td>
+              <td style="white-space:nowrap;">
+                <button type="button" class="btn-plain rsl-edit" data-id="${r.id}">直す</button>
+                <button type="button" class="btn-plain rsl-delete" data-id="${r.id}">消す</button>
+              </td>
+            </tr>`
+            )
+            .join('')}</tbody>
+        </table>
+        </div>
+        <p class="hint">問い合わせ番号を押すと、佐川のページで荷物の状況を見られます。</p>`;
+    }
+    listEl.querySelectorAll('.rsl-edit').forEach((b) =>
+      b.addEventListener('click', () => startEdit(shipments.find((r) => r.id === b.dataset.id)))
+    );
+    listEl.querySelectorAll('.rsl-delete').forEach((b) =>
+      b.addEventListener('click', async () => {
+        const row = shipments.find((r) => r.id === b.dataset.id);
+        if (!confirm(`${formatDateJp(row.shipped_on)}に送った分(${rslItemsText(row.items)})の記録を消します。よろしいですか？`)) return;
+        try {
+          await deleteRslShipment(row.id);
+          if (editingId === row.id) resetForm();
+          await load();
+        } catch (e) {
+          console.error(e);
+          alert('消せませんでした。通信状況を確認してもう一度お試しください。');
+        }
+      })
+    );
+
+    // 商品ごとの合計
+    const totals = new Map();
+    rows.forEach((r) => (r.items || []).forEach((it) => totals.set(it.jan, (totals.get(it.jan) || 0) + it.bags)));
+    const jans = [...RSL_PRODUCTS.map((p) => p.jan), ...[...totals.keys()].filter((j) => !RSL_PRODUCTS.some((p) => p.jan === j))];
+    let sumBags = 0;
+    let sumBalls = 0;
+    const body = jans
+      .map((jan) => {
+        const bags = totals.get(jan) || 0;
+        const balls = bags * rslProduct(jan).ballsPerBag;
+        sumBags += bags;
+        sumBalls += balls;
+        return `<tr><td>${escapeHtml(rslProduct(jan).name)}</td><td>${jan}</td><td>${bags}袋</td><td>${balls}個</td></tr>`;
+      })
+      .join('');
+    document.getElementById('rslTotalsLabel').textContent = monthEl.value
+      ? `${monthEl.value.slice(0, 4)}年${Number(monthEl.value.slice(5))}月に送った分の合計です。`
+      : 'これまでに送った分すべての合計です。';
+    document.getElementById('rslTotals').innerHTML = `
+      <table class="cal-list-table">
+        <thead><tr><th>商品</th><th>JANコード</th><th>袋数</th><th>玉の数</th></tr></thead>
+        <tbody>${body}<tr><td><b>合計</b></td><td></td><td><b>${sumBags}袋</b></td><td><b>${sumBalls}個</b></td></tr></tbody>
+      </table>`;
+  };
+
+  const load = async () => {
+    try {
+      shipments = await fetchRslShipments();
+    } catch (e) {
+      console.error(e);
+      document.getElementById('rslList').innerHTML =
+        '<p class="msg msg-error">読み込みに失敗しました。通信状況を確認して、ページを再読み込みしてください。</p>';
+      return;
+    }
+    renderMonthOptions();
+    renderList();
+  };
+
+  monthEl.addEventListener('change', renderList);
+  document.getElementById('rslCancelBtn').addEventListener('click', () => {
+    resetForm();
+    setMsg('', '');
+  });
+
+  document.getElementById('rslSubmitBtn').addEventListener('click', async () => {
+    const shippedOn = document.getElementById('rslDate').value;
+    const items = [];
+    for (const input of bagInputs()) {
+      if (input.value === '') continue;
+      const bags = Number(input.value);
+      if (!Number.isInteger(bags) || bags < 0) {
+        return setMsg(`${rslProduct(input.dataset.jan).name}の袋数は、0以上の整数で入れてください。`, 'error');
+      }
+      if (bags > 0) items.push({ jan: input.dataset.jan, bags });
+    }
+    const trackingRaw = document.getElementById('rslTracking').value;
+    const trackingNo = trackingRaw.replace(/[\s\-ー－‐]/g, '').replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+    const note = document.getElementById('rslNote').value.trim();
+    if (!shippedOn) return setMsg('送った日を選んでください。', 'error');
+    if (items.length === 0) return setMsg('送った商品の袋数を入れてください。', 'error');
+    if (trackingNo && !/^\d{12}$/.test(trackingNo)) {
+      return setMsg(`佐川の問い合わせ番号は12けたの数字です(いま${trackingNo.length}文字)。もう一度確かめてください。`, 'error');
+    }
+    if (!trackingNo && !confirm('佐川の問い合わせ番号が空です。あとで「直す」から入れられます。このまま記録しますか？')) return;
+    if (trackingNo) {
+      const dup = shipments.find((r) => r.tracking_no === trackingNo && r.id !== editingId);
+      if (dup && !confirm(`この問い合わせ番号は${formatDateJp(dup.shipped_on)}の記録にもう入っています。同じ荷物を2回記録していませんか？このまま記録しますか？`)) return;
+    }
+    const btn = document.getElementById('rslSubmitBtn');
+    btn.disabled = true;
+    setMsg(editingId ? '直しています…' : '記録しています…', '');
+    try {
+      const wasEditing = !!editingId;
+      await saveRslShipment({ id: editingId, shippedOn, items, trackingNo, note });
+      resetForm();
+      setMsg(`✓ ${formatDateJp(shippedOn)}の出荷(${rslItemsText(items)})を${wasEditing ? '直しました' : '記録しました'}。`, 'success');
+      await load();
+    } catch (e) {
+      console.error(e);
+      setMsg('保存に失敗しました。通信状況を確認してもう一度お試しください。', 'error');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // Excelで開けるCSV(商品ごとに1行。Excelの文字化けを防ぐためBOMを付ける)
+  document.getElementById('rslCsvBtn').addEventListener('click', () => {
+    const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const lines = [['送った日', '商品', 'JANコード', '袋数', '玉の数', '佐川の問い合わせ番号', 'メモ'].map(q).join(',')];
+    [...filtered()]
+      .sort((a, b) => (a.shipped_on < b.shipped_on ? -1 : a.shipped_on > b.shipped_on ? 1 : 0))
+      .forEach((r) =>
+        (r.items || []).forEach((it) => {
+          const p = rslProduct(it.jan);
+          // 問い合わせ番号は、Excelで数字として扱われて先頭の0や桁が崩れないよう文字列で書く
+          lines.push(
+            [r.shipped_on.replace(/-/g, '/'), p.name, `="${it.jan}"`, it.bags, it.bags * p.ballsPerBag, r.tracking_no ? `="${r.tracking_no}"` : '', r.note]
+              .map((v, i) => (i === 2 || i === 5 ? v : q(v)))
+              .join(',')
+          );
+        })
+      );
+    const blob = new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `RSL出荷記録_${monthEl.value || 'すべて'}_${todayStr()}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+
+  updateBalls();
+  await load();
 }
 
 route();
