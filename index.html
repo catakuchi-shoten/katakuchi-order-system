@@ -544,6 +544,17 @@
   }
   .msg-success { color: var(--success); background: #e6f4ea; }
   .msg-error { color: var(--danger); background: #fbe9e7; }
+  .rsl-drop {
+    border: 2px dashed var(--primary);
+    border-radius: 10px;
+    background: #eef6f3;
+    padding: 18px 14px;
+    text-align: center;
+    cursor: pointer;
+    margin-bottom: 8px;
+  }
+  .rsl-drop:hover, .rsl-drop:focus { background: #e2f0eb; outline: none; }
+  .rsl-drop-active { background: #d3eae2; border-style: solid; }
   .deadline-msg {
     font-size: 13px;
     color: var(--warning);
@@ -1109,7 +1120,7 @@
 </head>
 <body>
 <div id="app"></div>
-<script src="storage.js?v=202611301200"></script>
-<script src="app.js?v=202611301200"></script>
+<script src="storage.js?v=202611301300"></script>
+<script src="app.js?v=202611301300"></script>
 </body>
 </html>

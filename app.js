@@ -5488,6 +5488,12 @@ async function renderRslPage() {
       <div class="card" id="rslFormCard">
         <h2 id="rslFormTitle">出荷を記録する</h2>
         <p id="rslEditBanner" class="form-edit-banner" style="display:none;"></p>
+        <div id="rslDrop" class="rsl-drop" tabindex="0" role="button" aria-label="佐川の伝票PDFを読み込む">
+          <b>📄 佐川の伝票(PDF)をここにドラッグ&ドロップ</b><br>
+          <span class="hint">送った日(出荷日)と問い合わせ番号を自動で入れます。押すとファイルを選べます。</span>
+          <input type="file" id="rslPdfInput" accept="application/pdf,.pdf" style="display:none;">
+        </div>
+        <p id="rslPdfMsg" class="msg"></p>
         <div class="field">
           <label for="rslDate">送った日</label>
           <input type="date" id="rslDate" value="${todayStr()}">
@@ -5763,8 +5769,136 @@ async function renderRslPage() {
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   });
 
+  // 佐川の伝票PDF(e飛伝)から「出荷日」と「お問い合せ送り状№」を読み取って入れる。
+  const pdfMsgEl = document.getElementById('rslPdfMsg');
+  const setPdfMsg = (text, kind) => {
+    pdfMsgEl.textContent = text;
+    pdfMsgEl.className = kind ? `msg msg-${kind}` : 'msg';
+  };
+  const dropEl = document.getElementById('rslDrop');
+  const fileInput = document.getElementById('rslPdfInput');
+
+  const readLabelPdf = async (file) => {
+    if (!file) return;
+    if (!/\.pdf$/i.test(file.name) && file.type !== 'application/pdf') {
+      return setPdfMsg('PDFのファイルを入れてください。', 'error');
+    }
+    setPdfMsg(`「${file.name}」を読み込んでいます…`, '');
+    let found;
+    try {
+      found = parseSagawaLabelText(await extractPdfText(file));
+    } catch (e) {
+      console.error(e);
+      return setPdfMsg('PDFを読み込めませんでした。佐川の伝票のPDFか確かめてください。', 'error');
+    }
+    if (!found.date && found.trackingNos.length === 0) {
+      return setPdfMsg('この PDF からは、出荷日も問い合わせ番号も見つかりませんでした。手で入れてください。', 'error');
+    }
+    if (found.trackingNos.length > 1) {
+      return setPdfMsg(
+        `問い合わせ番号が${found.trackingNos.length}つ入っています(${found.trackingNos.map(rslFormatTracking).join('、')})。伝票は1枚ずつ入れてください。`,
+        'error'
+      );
+    }
+    if (found.date) document.getElementById('rslDate').value = found.date;
+    if (found.trackingNos[0]) document.getElementById('rslTracking').value = found.trackingNos[0];
+    const parts = [];
+    if (found.date) parts.push(`送った日 ${found.date.replace(/-/g, '/')}`);
+    else parts.push('出荷日は見つからなかったので、送った日は手で選んでください');
+    if (found.trackingNos[0]) parts.push(`問い合わせ番号 ${rslFormatTracking(found.trackingNos[0])}`);
+    else parts.push('問い合わせ番号は見つからなかったので、手で入れてください');
+    if (found.boxes) parts.push(`伝票の個数 ${found.boxes}箱`);
+    const dup = found.trackingNos[0] && shipments.find((r) => r.tracking_no === found.trackingNos[0] && r.id !== editingId);
+    if (dup) {
+      setPdfMsg(`⚠ この伝票(${rslFormatTracking(dup.tracking_no)})は${formatDateJp(dup.shipped_on)}の分としてもう記録されています。`, 'error');
+    } else {
+      setPdfMsg(`✓ 伝票から読み取りました: ${parts.join(' / ')}。商品の袋数を入れて「記録する」を押してください。`, 'success');
+    }
+    const firstBag = bagInputs()[0];
+    if (firstBag) firstBag.focus();
+  };
+
+  dropEl.addEventListener('click', () => fileInput.click());
+  dropEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      fileInput.click();
+    }
+  });
+  fileInput.addEventListener('change', () => {
+    readLabelPdf(fileInput.files[0]);
+    fileInput.value = '';
+  });
+  // 枠の外に落としてもブラウザがPDFを開いてしまわないよう、ページ全体で受け止めて読み込む。
+  const onDragOver = (e) => {
+    if (![...(e.dataTransfer?.types || [])].includes('Files')) return;
+    e.preventDefault();
+    dropEl.classList.add('rsl-drop-active');
+  };
+  const onDragLeave = (e) => {
+    if (e.target === document.documentElement || !e.relatedTarget) dropEl.classList.remove('rsl-drop-active');
+  };
+  const onDrop = (e) => {
+    if (![...(e.dataTransfer?.types || [])].includes('Files')) return;
+    e.preventDefault();
+    dropEl.classList.remove('rsl-drop-active');
+    readLabelPdf(e.dataTransfer.files[0]);
+  };
+  window.addEventListener('dragover', onDragOver);
+  window.addEventListener('dragleave', onDragLeave);
+  window.addEventListener('drop', onDrop);
+
   updateBalls();
   await load();
+}
+
+// PDFの読み取りには pdf.js を使う(RSLのページで伝票を入れた時だけ読み込む)。
+const PDFJS_BASE = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
+let pdfjsLoading = null;
+function loadPdfJs() {
+  if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+  if (!pdfjsLoading) {
+    pdfjsLoading = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = PDFJS_BASE + 'pdf.min.js';
+      s.integrity = 'sha384-/1qUCSGwTur9vjf/z9lmu/eCUYbpOTgSjmpbMQZ1/CtX2v/WcAIKqRv+U1DUCG6e';
+      s.crossOrigin = 'anonymous';
+      s.onload = () => {
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_BASE + 'pdf.worker.min.js';
+        resolve(window.pdfjsLib);
+      };
+      s.onerror = () => {
+        pdfjsLoading = null;
+        reject(new Error('pdf.js を読み込めませんでした'));
+      };
+      document.head.appendChild(s);
+    });
+  }
+  return pdfjsLoading;
+}
+
+async function extractPdfText(file) {
+  const pdfjs = await loadPdfJs();
+  const pdf = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+  const texts = [];
+  for (let i = 1; i <= pdf.numPages; i++) {
+    const page = await pdf.getPage(i);
+    const content = await page.getTextContent();
+    texts.push(content.items.map((it) => it.str).join(' '));
+  }
+  return texts.join('\n');
+}
+
+// e飛伝の伝票の文字から、出荷日・お問い合せ送り状№・個数を取り出す。
+function parseSagawaLabelText(text) {
+  const t = text.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0)).replace(/[／]/g, '/');
+  const dm = t.match(/出荷日\s*[：:]\s*(\d{4})\s*\/\s*(\d{1,2})\s*\/\s*(\d{1,2})/);
+  const date = dm ? `${dm[1]}-${dm[2].padStart(2, '0')}-${dm[3].padStart(2, '0')}` : '';
+  const trackingNos = [
+    ...new Set([...t.matchAll(/送り状\s*(?:№|No\.?|NO\.?)?\s*[：:]\s*(\d{4})\s*-?\s*(\d{4})\s*-?\s*(\d{4})/g)].map((m) => m[1] + m[2] + m[3])),
+  ];
+  const bm = t.match(/個数\s*[：:]\s*(\d+)/);
+  return { date, trackingNos, boxes: bm ? Number(bm[1]) : 0 };
 }
 
 route();
