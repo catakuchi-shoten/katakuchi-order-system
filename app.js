@@ -8,6 +8,11 @@ const STORES = [
   { slug: 'kai-hakko', name: '貝小屋はっこ', categories: ['oyster'] },
   // 'wholesale'は卸先と同じ「商品の発注」欄(商品プルダウン+数量)。卸先ではないので、冷凍牡蠣は牡蠣の発注欄で受ける。
   { slug: 'kaki-rokko-honmachi', name: '牡蠣小屋ろっこ本町店', categories: ['oyster', 'wholesale'] },
+  // カタクチ商店(工場)が拓人から引き取る分。店舗と同じ発注欄・締切で入れ、牡蠣受注店・配送受注店の集計に出す。
+  // 引き取った牡蠣はカタクチの冷凍庫で凍らせるため、牡蠣在庫管理では「出庫」ではなく、
+  // 仕入れ先「カタクチ」への入庫として自動で数える(FACTORY_STORE_SLUG / fetchStockInAll 参照)。
+  // 毎回発注する店ではないので、締切リマインド・発注通知(Edge Function側の店舗一覧・通知先)には登録しない。
+  { slug: 'katakuchi-kojo', name: 'カタクチ（工場）', categories: ['oyster'] },
   // shipping: 'courier' の店舗は配送トラックには載らず宅配便で発送するため、
   // 牡蠣受注の集計ではトラック積み込み用の「配送分」とは別に「宅配発送分」として扱う。
   { slug: 'choinomi-takahashi', name: 'ちょい飲みたかはし', categories: ['oyster'], shipping: 'courier' },
@@ -35,6 +40,10 @@ async function loadWholesaleProducts() {
     sortOrder: r.sort_order,
   }));
 }
+
+// カタクチ(工場)の引き取り分。牡蠣在庫管理では仕入れ先「カタクチ」への入庫として数える(storage.jsのfetchStockInAll)。
+const FACTORY_STORE_SLUG = 'katakuchi-kojo';
+const FACTORY_STOCK_SUPPLIER = 'カタクチ';
 
 const PIZZA_STORES = STORES.filter((s) => s.categories.includes('pizza'));
 const OYSTER_STORES = STORES.filter((s) => s.categories.includes('oyster'));
@@ -2501,7 +2510,7 @@ async function buildAndDownloadStockExcel(from, to) {
   const [allStockIn, allStockOutInternal, oysterOrdersInRange, stockResult] = await Promise.all([
     fetchStockInAll(),
     fetchStockOutInternalAll(),
-    fetchOysterOrdersRange(from, addDaysStr(to, 1)),
+    fetchStockOysterOrdersRange(from, addDaysStr(to, 1)),
     computeKakiStockBalance(to),
   ]);
   // 日ごとの配達の生・冷凍(S/M)。冷凍=冷凍庫の仕入れ先から出た分、生=配達合計−冷凍。
@@ -2738,7 +2747,7 @@ async function renderOysterAllocPage() {
   let orders, allocs, stock;
   try {
     [orders, allocs, stock] = await Promise.all([
-      fetchOysterOrdersRange(dateStr, dateStr),
+      fetchStockOysterOrdersRange(dateStr, dateStr),
       fetchOysterAllocationsRange(dateStr, dateStr),
       computeKakiStockBalance('2099-12-31'),
     ]);
@@ -2907,7 +2916,7 @@ async function computeKakiStockBalance(asOfDate) {
   // 翌日分の発注も1日多く取得しておく(asOfDate時点ですでに発送済みとして計上するため)。
   const [allStockInRows, shippedRows, internalOutRows, allocRows] = await Promise.all([
     fetchStockInAll(),
-    fetchOysterOrdersRange(KAKI_STOCK_TRACKING_START_DATE, addDaysStr(asOfDate, 1)),
+    fetchStockOysterOrdersRange(KAKI_STOCK_TRACKING_START_DATE, addDaysStr(asOfDate, 1)),
     fetchStockOutInternalAll(),
     fetchOysterAllocationsRange(DIRECT_SHIP_FROM_DATE, addDaysStr(asOfDate, 1)),
   ]);
@@ -3244,7 +3253,7 @@ async function renderStockBalancePage() {
       const [allStockInRows, shippedRows, internalOutRows] = await Promise.all([
         fetchStockInAll(),
         shippedRangeStart <= monthEnd
-          ? fetchOysterOrdersRange(shippedRangeStart, addDaysStr(monthEnd, 1))
+          ? fetchStockOysterOrdersRange(shippedRangeStart, addDaysStr(monthEnd, 1))
           : Promise.resolve([]),
         fetchStockOutInternalAll(),
       ]);
@@ -3302,7 +3311,9 @@ async function renderStockBalancePage() {
                 Number(r.mixed_boxes),
                 Number(r.s_boxes),
                 Number(r.m_boxes)
-              )}${r.note ? `(${escapeHtml(r.note)})` : ''}<button class="cal-del-btn" data-id="${r.id}">×</button></div>`
+              )}${r.note ? `(${escapeHtml(r.note)}${r.auto_from_order ? '・工場の発注から自動' : ''})` : ''}${
+                r.auto_from_order ? '' : `<button class="cal-del-btn" data-id="${r.id}">×</button>`
+              }</div>`
           )
           .join('');
         const outHtml =
@@ -3459,8 +3470,8 @@ async function renderStockBalancePage() {
           .map(
             (r) =>
               `<div class="cal-list-line">${compactQty(Number(r.mixed_boxes), Number(r.s_boxes), Number(r.m_boxes))}${
-                r.note ? `<span class="cal-list-line-label">(${escapeHtml(r.note)})</span>` : ''
-              }<button class="cal-del-btn" data-id="${r.id}">×</button></div>`
+                r.note ? `<span class="cal-list-line-label">(${escapeHtml(r.note)}${r.auto_from_order ? '・工場の発注から自動' : ''})</span>` : ''
+              }${r.auto_from_order ? '' : `<button class="cal-del-btn" data-id="${r.id}">×</button>`}</div>`
           )
           .join('');
 
@@ -4263,7 +4274,7 @@ function renderStockOutFormPageImpl({ purpose, navKey, heading, hint, courierOnl
         // 取得したうえで、実際にこの日発送した分(oysterShipDateがdateのもの)に絞り込む。
         // courierOnly(日別ページの「宅配発送」から来た場合)は、トラック配送の店舗を
         // 混ぜると紛らわしいので宅配便の店舗だけに絞る。
-        const rows = (await fetchOysterOrdersRange(date, addDaysStr(date, 1)))
+        const rows = (await fetchStockOysterOrdersRange(date, addDaysStr(date, 1)))
           .filter((r) => !r.no_order)
           .filter((r) => oysterShipDate(r) === date)
           .filter((r) => !courierOnly || COURIER_STORE_SLUGS.has(r.store_slug));
@@ -4389,7 +4400,7 @@ async function renderStockDayPage() {
       const [allStockIn, allStockOut, shippedRowsRaw] = await Promise.all([
         fetchStockInAll(),
         fetchStockOutInternalAll(),
-        fetchOysterOrdersRange(dateStr, addDaysStr(dateStr, 1)),
+        fetchStockOysterOrdersRange(dateStr, addDaysStr(dateStr, 1)),
       ]);
       const shippedRows = shippedRowsRaw.filter((r) => oysterShipDate(r) === dateStr);
       const inRows = allStockIn.filter((r) => r.in_date === dateStr);
@@ -4580,7 +4591,11 @@ async function renderStockDayPage() {
             <td>${escapeHtml(r.note || '')}</td>
             <td>${stockCompactQty(Number(r.mixed_boxes), Number(r.s_boxes), Number(r.m_boxes))}</td>
             <td>${escapeHtml(r.registered_by || '')}</td>
-            <td class="day-row-actions"><button type="button" class="btn-plain day-del-in-btn" data-id="${r.id}">削除</button></td>
+            <td class="day-row-actions">${
+              r.auto_from_order
+                ? '<span class="hint">工場の発注を直すと変わります</span>'
+                : `<button type="button" class="btn-plain day-del-in-btn" data-id="${r.id}">削除</button>`
+            }</td>
           </tr>`
         )
         .join('');

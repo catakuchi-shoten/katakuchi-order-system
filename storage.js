@@ -342,11 +342,38 @@ async function deleteWholesaleProduct(code) {
 
 // ---- 牡蠣在庫(入庫) ----
 
+// 入庫の一覧。手で記録した入庫(kaki_stock_in)に、カタクチ(工場)の牡蠣発注を
+// 「配達日に仕入れ先カタクチへ入庫した」ものとして自動で足して返す(工場の冷凍庫で凍らせるため)。
+// 自動の行は auto_from_order: true で、画面からは削除できない(直すときは工場の発注を直す)。
 async function fetchStockInAll() {
   assertClient();
-  const { data, error } = await sb.from('kaki_stock_in').select('*').order('in_date', { ascending: false });
-  if (error) throw error;
-  return data || [];
+  const [manualRes, factoryRes] = await Promise.all([
+    sb.from('kaki_stock_in').select('*').order('in_date', { ascending: false }),
+    sb.from('oyster_orders').select('*').eq('store_slug', FACTORY_STORE_SLUG),
+  ]);
+  if (manualRes.error) throw manualRes.error;
+  if (factoryRes.error) throw factoryRes.error;
+  const autoRows = (factoryRes.data || [])
+    .filter((r) => !r.no_order)
+    .filter((r) => (Number(r.mixed_boxes) || 0) + (Number(r.s_boxes) || 0) + (Number(r.m_boxes) || 0) > 0)
+    .map((r) => ({
+      id: `auto-${r.id}`,
+      in_date: r.order_date,
+      mixed_boxes: Number(r.mixed_boxes) || 0,
+      s_boxes: Number(r.s_boxes) || 0,
+      m_boxes: Number(r.m_boxes) || 0,
+      note: FACTORY_STOCK_SUPPLIER,
+      registered_by: '工場の発注から自動',
+      auto_from_order: true,
+    }));
+  return [...(manualRes.data || []), ...autoRows].sort((a, b) => (a.in_date < b.in_date ? 1 : a.in_date > b.in_date ? -1 : 0));
+}
+
+// 牡蠣在庫管理で使う発注一覧。カタクチ(工場)の発注は冷凍庫からの出庫ではなく入庫として
+// 数える(fetchStockInAll)ので、ここでは除く。受注集計(牡蠣受注店など)はfetchOysterOrdersRangeをそのまま使う。
+async function fetchStockOysterOrdersRange(from, to) {
+  const rows = await fetchOysterOrdersRange(from, to);
+  return rows.filter((r) => r.store_slug !== FACTORY_STORE_SLUG);
 }
 
 async function saveStockIn({ inDate, mixedBoxes, sBoxes, mBoxes, note, registeredBy }) {
