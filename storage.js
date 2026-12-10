@@ -207,7 +207,7 @@ async function fetchWholesaleOrder(storeSlug, date) {
   return data;
 }
 
-async function saveWholesaleOrder({ storeSlug, storeName, date, items, content, note, mixedBoxes, sBoxes, mBoxes, syncOyster = true }) {
+async function saveWholesaleOrder({ storeSlug, storeName, date, items, content, note, desiredTimeSlot, shipTo, mixedBoxes, sBoxes, mBoxes, syncOyster = true }) {
   assertClient();
   const { error } = await sb.from('wholesale_orders').upsert(
     {
@@ -217,6 +217,8 @@ async function saveWholesaleOrder({ storeSlug, storeName, date, items, content, 
       items,
       content,
       note: note || '',
+      desired_time_slot: desiredTimeSlot || null,
+      ship_to: shipTo || null,
       confirmed_at: null,
       updated_at: new Date().toISOString(),
     },
@@ -225,7 +227,7 @@ async function saveWholesaleOrder({ storeSlug, storeName, date, items, content, 
   if (error) throw error;
   if (!syncOyster) return;
   if (mixedBoxes + sBoxes + mBoxes > 0) {
-    await saveOysterOrder({ storeSlug, storeName, date, mixedBoxes, sBoxes, mBoxes, noOrder: false });
+    await saveOysterOrder({ storeSlug, storeName, date, mixedBoxes, sBoxes, mBoxes, noOrder: false, desiredTimeSlot, shipTo });
   } else {
     const { error: delError } = await sb.from('oyster_orders').delete().eq('store_slug', storeSlug).eq('order_date', date);
     if (delError) throw delError;

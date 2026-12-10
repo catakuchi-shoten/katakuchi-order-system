@@ -94,6 +94,10 @@ const DEFAULT_SHIP_TO = SHIP_TO_OPTIONS[0];
 // 既存データなので、遡って解釈を変えない(すでに記録済みの配達の仕入れ先と食い違い、
 // 仕入れ先ごとの残りの計算がズレてしまうため)。
 const DESIRED_ARRIVAL_EFFECTIVE_FROM = '2026-09-11';
+// 卸先の発注日=配送希望日(着日)として在庫の出庫日を前日にする開始日(2026-12-06時点で卸先の注文は0件)。
+const WHOLESALE_ARRIVAL_EFFECTIVE_FROM = '2026-12-07';
+// 卸先の送り先: 登録済みの住所(いつもの送り先)か、別の送り先(取引先への直送など)。
+const WS_SHIP_TO_USUAL = 'いつもの送り先';
 
 // oyster_ordersの1行から、実際にこの冷凍庫から牡蠣が出た日(発送日)を求める。
 // DESIRED_ARRIVAL_EFFECTIVE_FROM以降のDESIRED_ARRIVAL_STORE_SLUGS対象店舗は、order_date
@@ -101,8 +105,13 @@ const DESIRED_ARRIVAL_EFFECTIVE_FROM = '2026-09-11';
 // 受注集計(発注一覧の表示)側は着希望日をそのまま見せたいので、order_dateを直接使い続ける
 // (このヘルパーは在庫管理関連の集計だけで使うこと)。
 function oysterShipDate(row) {
+  // 卸先(wholesale_customers)の日付は「配送希望日(着日)」なので、前日に発送したものとして数える
+  // (卸先の冷凍牡蠣の注文は WHOLESALE_ARRIVAL_EFFECTIVE_FROM 以降にしか無いので、過去分の解釈は変わらない)。
+  const isWholesaleArrival =
+    !!(findStore(row.store_slug) || {}).customer && row.order_date >= WHOLESALE_ARRIVAL_EFFECTIVE_FROM;
   const isDesiredArrival =
-    DESIRED_ARRIVAL_STORE_SLUGS.has(row.store_slug) && row.order_date >= DESIRED_ARRIVAL_EFFECTIVE_FROM;
+    isWholesaleArrival ||
+    (DESIRED_ARRIVAL_STORE_SLUGS.has(row.store_slug) && row.order_date >= DESIRED_ARRIVAL_EFFECTIVE_FROM);
   return isDesiredArrival ? addDaysStr(row.order_date, -1) : row.order_date;
 }
 
@@ -483,6 +492,23 @@ const PRODUCT_DEFS = {
           <button type="button" id="${id}-addItem" class="wholesale-add-btn">注文に追加 →</button>
           <p id="${id}-entry-msg" class="msg"></p>
         </div>
+        <div class="wholesale-delivery" id="${id}-delivery">
+          <div class="field">
+            <label for="${id}-timeslot">希望時間帯</label>
+            <select id="${id}-timeslot">${TIME_SLOT_OPTIONS.map(
+              (t) => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`
+            ).join('')}</select>
+          </div>
+          <div class="field">
+            <label for="${id}-shiptoMode">送り先</label>
+            <select id="${id}-shiptoMode">
+              <option value="usual">${WS_SHIP_TO_USUAL}(登録の住所)</option>
+              <option value="other">別の送り先(取引先への直送など)</option>
+            </select>
+            <textarea id="${id}-shiptoOther" rows="3" style="display:none;margin-top:6px"
+              placeholder="お名前(店名)・郵便番号・住所・電話番号"></textarea>
+          </div>
+        </div>
         <div class="field wholesale-note">
           <label for="${id}-note">備考(任意)</label>
           <textarea id="${id}-note" rows="2"></textarea>
@@ -518,6 +544,13 @@ const PRODUCT_DEFS = {
       const qtyEl = document.getElementById(`${id}-qty`);
       // 冷凍牡蠣(在庫連動の商品)は卸先だけ。卸先以外の店舗は牡蠣の発注欄で注文する。
       document.getElementById(`${id}-cart`).dataset.allowStock = store && store.customer ? '1' : '';
+      // 希望時間帯・送り先は宅配で送る卸先だけ(本町店などトラック配送の店舗には出さない)。
+      const deliveryEl = document.getElementById(`${id}-delivery`);
+      deliveryEl.style.display = store && store.customer ? '' : 'none';
+      // ①配送希望日の枠の中に、希望時間帯・送り先を並べる。
+      dateField.append(deliveryEl);
+      deliveryEl.dataset.enabled = store && store.customer ? '1' : '';
+      document.getElementById(`${id}-shiptoMode`).addEventListener('change', () => wsRefreshShipTo(id));
       wsSetUsual(id, (store && store.usualItems) || [], 'いつもの商品');
       wsRefreshProductOptions(id);
       productEl.addEventListener('change', () => {
@@ -576,10 +609,14 @@ const PRODUCT_DEFS = {
       });
       assertWithinStockLimit(id, boxes);
       const note = document.getElementById(`${id}-note`).value.trim();
+      const delivery = wsReadDelivery(id);
+      if (delivery.shipTo === null) fail('別の送り先のお名前・住所・電話番号を入れてください。');
       return {
         items,
         note,
-        content: wholesaleContentText(items, note),
+        desiredTimeSlot: delivery.desiredTimeSlot,
+        shipTo: delivery.shipTo,
+        content: wholesaleContentText(items, note, delivery),
         mixedBoxes: boxes.mixed,
         sBoxes: boxes.s,
         mBoxes: boxes.m,
@@ -589,6 +626,7 @@ const PRODUCT_DEFS = {
       PRODUCT_DEFS.wholesale.clearValue(id);
       ((row && row.items) || []).forEach((it) => wsAddCartRow(id, it.code, it.qty));
       document.getElementById(`${id}-note`).value = (row && row.note) || '';
+      wsFillDelivery(id, row);
       wsRefreshCartEmpty(id);
     },
     clearValue: (id) => {
@@ -597,6 +635,7 @@ const PRODUCT_DEFS = {
       document.getElementById(`${id}-qty`).value = '';
       document.getElementById(`${id}-note`).value = '';
       document.getElementById(`${id}-entry-msg`).textContent = '';
+      wsFillDelivery(id, null);
       wsRefreshEntryInfo(id);
       wsRefreshCartEmpty(id);
     },
@@ -604,6 +643,9 @@ const PRODUCT_DEFS = {
       // applyLockStateが入力欄を無効化した後に呼ばれるので、備考欄の状態でロック中かどうかを判断する。
       const locked = document.getElementById(`${id}-note`).disabled;
       document.getElementById(`${id}-addItem`).disabled = locked;
+      [`${id}-timeslot`, `${id}-shiptoMode`, `${id}-shiptoOther`].forEach((k) => {
+        document.getElementById(k).disabled = locked;
+      });
       document.querySelectorAll(`#${id}-cart .js-cart-remove`).forEach((btn) => {
         btn.disabled = locked;
       });
@@ -774,14 +816,47 @@ function wsAddEntryToCart(id) {
 }
 
 // 卸先の発注内容を、受注一覧・納品明細書に出す文字列にする(冷凍牡蠣はkgも併記)。
-function wholesaleContentText(items, note) {
+function wholesaleContentText(items, note, delivery) {
   const lines = items.map((it) => {
     const product = WHOLESALE_PRODUCTS.find((p) => p.code === it.code);
     const kg = product && product.stock ? `(${it.qty * 15}kg)` : '';
     return `${it.name} ${it.qty}${it.unit}${kg}`;
   });
+  if (delivery && delivery.enabled) {
+    lines.push(`希望時間帯: ${delivery.desiredTimeSlot || '指定なし'}`);
+    lines.push(`送り先: ${delivery.shipTo || WS_SHIP_TO_USUAL}`);
+  }
   if (note) lines.push(`備考: ${note}`);
   return lines.join('\n');
+}
+
+// 卸先の希望時間帯・送り先の入力欄(宅配で送る卸先だけ表示)。
+function wsRefreshShipTo(id) {
+  const other = document.getElementById(`${id}-shiptoMode`).value === 'other';
+  document.getElementById(`${id}-shiptoOther`).style.display = other ? '' : 'none';
+}
+
+// 戻り値の shipTo: ''=いつもの送り先 / 文字列=別の送り先 / null=別の送り先を選んだのに未記入。
+function wsReadDelivery(id) {
+  const enabled = document.getElementById(`${id}-delivery`).dataset.enabled === '1';
+  if (!enabled) return { enabled: false, desiredTimeSlot: '', shipTo: '' };
+  const slot = document.getElementById(`${id}-timeslot`).value;
+  const mode = document.getElementById(`${id}-shiptoMode`).value;
+  const other = document.getElementById(`${id}-shiptoOther`).value.trim();
+  return {
+    enabled: true,
+    desiredTimeSlot: slot && slot !== '指定なし' ? slot : '',
+    shipTo: mode === 'other' ? other || null : '',
+  };
+}
+
+function wsFillDelivery(id, row) {
+  const slot = (row && row.desired_time_slot) || '指定なし';
+  const shipTo = (row && row.ship_to) || '';
+  document.getElementById(`${id}-timeslot`).value = TIME_SLOT_OPTIONS.includes(slot) ? slot : '指定なし';
+  document.getElementById(`${id}-shiptoMode`).value = shipTo ? 'other' : 'usual';
+  document.getElementById(`${id}-shiptoOther`).value = shipTo;
+  wsRefreshShipTo(id);
 }
 
 const app = document.getElementById('app');
