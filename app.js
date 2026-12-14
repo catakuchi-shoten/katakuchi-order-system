@@ -201,15 +201,34 @@ const TRUCK_OYSTER_DEADLINE_RULE = {
   deadlineLabel: '前々日 23:59',
 };
 
+// 届くまでに日数がかかる卸先(離島など)。商品の発注(wholesale)で、配送希望日をこの日数だけ後ろにずらして締切を決める。
+// 例: 呑みんちゅ(奄美・ヤマトで中2日)=2 → 12/15発送で12/18着。12/18着の締切は、ほかの卸先の12/16着と同じ
+//     (2営業日前の12:00=12/14 12:00)。2026-12-14 庄子さん「15日に発送であれば18日から指定できるようにして」。
+const WHOLESALE_EXTRA_TRANSIT_DAYS = {
+  'w-mxn4z607': 2, // 株式会社 呑みんちゅ(鹿児島県奄美市)
+};
+
+function extraTransitDays(category, storeSlug) {
+  return category === 'wholesale' ? WHOLESALE_EXTRA_TRANSIT_DAYS[storeSlug] || 0 : 0;
+}
+
 // 店舗+カテゴリの締切の決まり(何日前・何時何分・土日祝を飛ばすか・表示用ラベル)。
 function deadlineRule(category, storeSlug) {
   if (category === 'oyster' && storeSlug && !COURIER_STORE_SLUGS.has(storeSlug)) return TRUCK_OYSTER_DEADLINE_RULE;
+  const extra = extraTransitDays(category, storeSlug);
+  if (extra) {
+    return {
+      ...PRODUCT_DEFS[category],
+      deadlineLabel: `発送日の前の営業日 12:00(届くまで中${extra}日かかるため、配送希望日は発送日の${extra + 1}日後から選べます。例: 12/15発送→12/18着・締切12/14 12:00)`,
+    };
+  }
   return PRODUCT_DEFS[category];
 }
 
 function orderDeadline(dateStr, category, storeSlug) {
   const def = deadlineRule(category, storeSlug);
   const d = new Date(dateStr + 'T00:00:00');
+  d.setDate(d.getDate() - extraTransitDays(category, storeSlug));
   let remaining = def.deadlineDaysBefore || 1;
   while (remaining > 0) {
     d.setDate(d.getDate() - 1);
