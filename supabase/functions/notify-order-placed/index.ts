@@ -44,7 +44,7 @@ Deno.serve(async (req) => {
     return new Response("method not allowed", { status: 405, headers: CORS_HEADERS });
   }
 
-  let body: { storeSlug?: string; date?: string; category?: string; isUpdate?: boolean };
+  let body: { storeSlug?: string; date?: string; category?: string; isUpdate?: boolean; orderId?: string; action?: string };
   try {
     body = await req.json();
   } catch {
@@ -79,7 +79,8 @@ Deno.serve(async (req) => {
   }
 
   if (isWholesale) {
-    return await notifyWholesale(supabase, target, storeSlug, date, body.isUpdate === true);
+    const action = body.action === "updated" || body.action === "cancelled" ? body.action : body.isUpdate === true ? "updated" : "placed";
+    return await notifyWholesale(supabase, target, storeSlug, date, action, body.orderId ?? null);
   }
 
   const { data: order, error: orderError } = await supabase
@@ -130,16 +131,20 @@ async function notifyWholesale(
   target: { webhook_url: string; mention_role_id: string | null },
   storeSlug: string,
   date: string,
-  // 同じ日の発注を上書きした(=変更)とき。クライアントからの申告だが、通知の見出しを変えるだけで
-  // 内容はDBの値を読み直すので、偽装されても困ることはない。
-  isUpdate = false,
+  // placed=新しい注文 / updated=修正 / cancelled=キャンセル(クライアントが削除する前に呼ぶ)。
+  // クライアントからの申告だが、見出しを変えるだけで内容はDBの値を読み直すので、偽装されても困ることはない。
+  action: "placed" | "updated" | "cancelled" = "placed",
+  // 2026-12-14〜 1回の発注ごとに1件。orderIdがあればその注文、無ければ(古い画面から)その日の最新の注文。
+  orderId: string | null = null,
 ) {
-  const { data: order, error } = await supabase
+  let query = supabase
     .from("wholesale_orders")
     .select("store_name, content")
     .eq("store_slug", storeSlug)
-    .eq("order_date", date)
-    .maybeSingle();
+    .eq("order_date", date);
+  query = orderId ? query.eq("id", orderId) : query.order("updated_at", { ascending: false }).limit(1);
+  const { data: rows, error } = await query;
+  const order = (rows ?? [])[0] ?? null;
   if (error) {
     console.error(error);
     return new Response("error", { status: 500, headers: CORS_HEADERS });
@@ -160,9 +165,29 @@ async function notifyWholesale(
   const who = customer ? `**${order.store_name} 様**(卸先)` : `**${order.store_name}**`;
   const dateLabel = date.slice(5).replace("-", "/");
   const mention = target.mention_role_id ? `<@&${target.mention_role_id}> ` : "";
-  const text = isUpdate
-    ? `${mention}【変更】${who}の発注が変更されました(配送希望日 ${dateLabel}・変更後の内容)\n${order.content}`
-    : `${mention}${who}から商品の発注が入りました(配送希望日 ${dateLabel})\n${order.content}`;
+  // 同じ配送日のほかの注文の件数(まとめて送るので、件数を添える)。
+  const { count } = await supabase
+    .from("wholesale_orders")
+    .select("id", { count: "exact", head: true })
+    .eq("store_slug", storeSlug)
+    .eq("order_date", date);
+  // キャンセルも削除の前に呼ばれるので、どの場合もこの注文自身が1件に入っている。
+  const others = Math.max(0, (count ?? 0) - 1);
+  const dayNote =
+    action === "cancelled"
+      ? others > 0
+        ? `\n(この日のほかの注文${others}件はそのままです)`
+        : `\n(この日の注文はなくなりました)`
+      : others > 0
+      ? `\n(この日はほかにも注文が${others}件あります。まとめて発送してください)`
+      : "";
+  const head =
+    action === "updated"
+      ? `【修正】${who}の注文が修正されました(配送希望日 ${dateLabel}・修正後の内容)`
+      : action === "cancelled"
+      ? `【キャンセル】${who}の注文がキャンセルされました(配送希望日 ${dateLabel}・キャンセルした内容)`
+      : `${who}から商品の発注が入りました(配送希望日 ${dateLabel})`;
+  const text = `${mention}${head}\n${order.content}${dayNote}`;
 
   const res = await fetch(target.webhook_url, {
     method: "POST",
