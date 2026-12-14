@@ -1593,6 +1593,8 @@ function mountProductSection(container, store, category, options = {}) {
   const submitBtn = document.getElementById(`${id}-submitBtn`);
   const recentEl = document.getElementById(`${id}-recent`);
   let hasExisting = false;
+  // 表示中の日付の保存済みの発注(卸先の上書き確認・同じ内容の二重送信の防止に使う)。
+  let existingRow = null;
   let locked = false;
   let lockReason = null; // 'deadline' | 'confirmed' | null
   // 在庫による受付上限(stockOrderLimit)用: 管理者ページかどうかと、表示中の日付の保存済み発注の数量。
@@ -1651,6 +1653,7 @@ function mountProductSection(container, store, category, options = {}) {
         document.getElementById(`${id}-shipto`).value = (row && row.ship_to) || DEFAULT_SHIP_TO;
       }
       hasExisting = def.hasValue(row);
+      existingRow = hasExisting ? row : null;
       if (def.stockBoxesOfRow) setStockExisting(def.stockBoxesOfRow(row));
       const isConfirmed = !!(row && row.confirmed_at);
       const deadlinePassed = isPastDeadline(date, category, store.slug);
@@ -1677,7 +1680,11 @@ function mountProductSection(container, store, category, options = {}) {
             `<li class="clickable" data-date="${r.order_date}"><span class="recent-date">${formatDateJp(
               r.order_date
             )}${
-              bypassLock ? `<span class="recent-submitted">発注日時: ${formatDateTimeJp(r.updated_at)}</span>` : ''
+              bypassLock
+                ? `<span class="recent-submitted">発注日時: ${formatDateTimeJp(r.updated_at)}</span>`
+                : category === 'wholesale' && r.updated_at
+                ? `<span class="recent-submitted">受付日時: ${formatDateTimeJp(r.updated_at)}</span>`
+                : ''
             }</span><span class="recent-body">${def.recentText(r)}</span></li>`
         )
         .join('')}</ul>`;
@@ -1724,15 +1731,46 @@ function mountProductSection(container, store, category, options = {}) {
         values.desiredTimeSlot = document.getElementById(`${id}-timeslot`).value;
         values.shipTo = document.getElementById(`${id}-shipto`).value;
       }
+      // 卸先は「取引先×配送日」で1件なので、同じ日にもう一度発注すると前の内容が上書きされる。
+      // 取引先が送れていないと思って何度も押さないよう、同じ内容なら保存せず、違う内容なら上書きしてよいか確かめる。
+      const isWholesale = category === 'wholesale';
+      const isUpdate = hasExisting;
+      if (isWholesale && isUpdate && existingRow) {
+        if ((existingRow.content || '') === (values.content || '')) {
+          msgEl.textContent = `✓ ${formatDateJp(date)}着の発注は、この内容ですでに受け付けています(もう一度押す必要はありません)。`;
+          msgEl.className = 'msg msg-success';
+          msgEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          return;
+        }
+        if (
+          !bypassLock &&
+          !confirm(
+            `${formatDateJp(date)}着の発注は、すでに受け付けています。\n\n【受付済みの内容】\n${existingRow.content}\n\n` +
+              `【今回の内容】\n${values.content}\n\n今回の内容に変更しますか？(受付済みの内容は消えて、今回の内容に置きかわります)`
+          )
+        ) {
+          msgEl.textContent = '変更をやめました。受付済みの内容はそのままです。';
+          msgEl.className = 'msg';
+          return;
+        }
+      }
       await def.save({ storeSlug: store.slug, storeName: store.name, date }, values);
-      if ((category === 'oyster' && !values.noOrder) || category === 'wholesale') {
+      if ((category === 'oyster' && !values.noOrder) || isWholesale) {
         // 発注が入ったことをDiscordに通知(対象店舗未登録ならEdge Function側で何もしない)。
         // 発注保存自体は成功しているので、通知は待たずに投げっぱなしにする。
-        notifyOrderPlaced({ storeSlug: store.slug, date, category });
+        notifyOrderPlaced({ storeSlug: store.slug, date, category, isUpdate });
       }
-      msgEl.textContent = `✓ ${formatDateJp(date)}の発注を保存しました。`;
+      if (isWholesale) {
+        msgEl.textContent = isUpdate
+          ? `✓ ${formatDateJp(date)}着の発注を変更しました。変更後の内容は下の「これまでの発注」で確認できます。`
+          : `✓ ${formatDateJp(date)}着の発注を受け付けました。内容は下の「これまでの発注」で確認できます。`;
+      } else {
+        msgEl.textContent = `✓ ${formatDateJp(date)}の発注を保存しました。`;
+      }
       msgEl.className = 'msg msg-success';
+      if (isWholesale) msgEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
       hasExisting = true;
+      existingRow = { ...(existingRow || {}), content: values.content };
       setStockExisting({ mixed: values.mixedBoxes || 0, s: values.sBoxes || 0, m: values.mBoxes || 0 });
       if (def.clearAfterSubmit) {
         def.clearValue(id);
@@ -1766,6 +1804,7 @@ function mountProductSection(container, store, category, options = {}) {
       await def.del(store.slug, date);
       def.clearValue(id);
       hasExisting = false;
+      existingRow = null;
       setStockExisting({});
       msgEl.textContent = `${formatDateJp(date)}の発注をキャンセルしました。`;
       msgEl.className = 'msg msg-success';

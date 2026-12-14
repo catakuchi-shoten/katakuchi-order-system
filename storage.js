@@ -530,7 +530,8 @@ async function deleteStockOutInternal(id) {
 // ---- 発注確定時のDiscord通知(ちょい飲みたかはしの牡蠣発注と、卸先の発注) ----
 // Edge Function側で通知先未登録なら何もしないので、対象外の店舗から呼んでも安全。
 // 発注自体は成功させたいので、通知の失敗は握りつぶす(呼び出し元でawaitしなくてもよい)。
-async function notifyOrderPlaced({ storeSlug, date, category = 'oyster' }) {
+// isUpdate: 同じ日の発注がすでにあって、それを上書きした(=変更)ときにtrue。通知に「【変更】」を付けるためだけに使う。
+async function notifyOrderPlaced({ storeSlug, date, category = 'oyster', isUpdate = false }) {
   try {
     await fetch(`${SUPABASE_URL}/functions/v1/notify-order-placed`, {
       method: 'POST',
@@ -539,7 +540,7 @@ async function notifyOrderPlaced({ storeSlug, date, category = 'oyster' }) {
         Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
         apikey: SUPABASE_ANON_KEY,
       },
-      body: JSON.stringify({ storeSlug, date, category }),
+      body: JSON.stringify({ storeSlug, date, category, isUpdate: !!isUpdate }),
     });
   } catch (e) {
     console.error('notifyOrderPlaced failed', e);
