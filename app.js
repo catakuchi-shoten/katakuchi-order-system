@@ -673,7 +673,8 @@ const PRODUCT_DEFS = {
     save: (base, values) =>
       saveWholesaleOrder({ ...base, ...values, syncOyster: !!(findStore(base.storeSlug) || {}).customer }),
     fetchRecent: fetchWholesaleOrdersByStore,
-    fetchRange: fetchWholesaleOrdersRange,
+    // 同じ取引先・同じ配送日の注文はまとめて送るので、集計では1日分に合計する。
+    fetchRange: (from, to) => fetchWholesaleOrdersRangeMerged(from, to),
     del: (storeSlug, date) => deleteWholesaleOrder(storeSlug, date, !!(findStore(storeSlug) || {}).customer),
   },
 };
@@ -857,6 +858,536 @@ function wsFillDelivery(id, row) {
   document.getElementById(`${id}-shiptoMode`).value = shipTo ? 'other' : 'usual';
   document.getElementById(`${id}-shiptoOther`).value = shipTo;
   wsRefreshShipTo(id);
+}
+
+// ---- 卸先の注文を「取引先×配送日」でまとめる(2026-12-14〜 1回の発注ごとに1件になったため) ----
+// 同じ日の注文はまとめて送るので、集計画面・納品書・確認済みの操作では1日分を1つとして扱う。
+// 1件だけの日はそのまま返す。2件以上なら商品を合計し、希望時間帯・送り先・備考を並べる。
+function mergeWholesaleRows(rows) {
+  const groups = new Map();
+  (rows || []).forEach((r) => {
+    const key = `${r.order_date}__${r.store_slug}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(r);
+  });
+  const merged = [];
+  groups.forEach((list) => {
+    if (list.length === 1) {
+      merged.push({ ...list[0], order_count: 1 });
+      return;
+    }
+    list.sort((a, b) => String(a.created_at || a.updated_at).localeCompare(String(b.created_at || b.updated_at)));
+    const items = [];
+    list.forEach((r) =>
+      (r.items || []).forEach((it) => {
+        const found = items.find((x) => x.code === it.code);
+        if (found) found.qty += Number(it.qty) || 0;
+        else items.push({ ...it, qty: Number(it.qty) || 0 });
+      })
+    );
+    const uniq = (arr) => [...new Set(arr)];
+    const isCustomer = !!(findStore(list[0].store_slug) || {}).customer;
+    const slots = uniq(list.map((r) => r.desired_time_slot || '指定なし'));
+    const shipTos = uniq(list.map((r) => r.ship_to || WS_SHIP_TO_USUAL));
+    const notes = list.map((r) => (r.note || '').trim()).filter(Boolean);
+    const lines = [`(注文${list.length}件をまとめています)`];
+    items.forEach((it) => {
+      const product = WHOLESALE_PRODUCTS.find((p) => p.code === it.code);
+      const kg = product && product.stock ? `(${it.qty * 15}kg)` : '';
+      lines.push(`${it.name} ${it.qty}${it.unit}${kg}`);
+    });
+    if (isCustomer) {
+      lines.push(`希望時間帯: ${slots.join('／')}`);
+      lines.push(`送り先: ${shipTos.join('／')}`);
+    }
+    notes.forEach((n) => lines.push(`備考: ${n}`));
+    const allConfirmed = list.every((r) => r.confirmed_at);
+    merged.push({
+      ...list[list.length - 1],
+      id: list[0].id,
+      items,
+      note: notes.join(' ／ '),
+      content: lines.join('\n'),
+      desired_time_slot: slots.length === 1 && slots[0] !== '指定なし' ? slots[0] : null,
+      ship_to: shipTos.length === 1 && shipTos[0] !== WS_SHIP_TO_USUAL ? shipTos[0] : null,
+      confirmed_at: allConfirmed ? list.map((r) => r.confirmed_at).sort().pop() : null,
+      updated_at: list.map((r) => r.updated_at).sort().pop(),
+      order_count: list.length,
+    });
+  });
+  return merged.sort((a, b) => String(b.order_date).localeCompare(String(a.order_date)));
+}
+
+const fetchWholesaleOrdersRangeMerged = async (from, to) => mergeWholesaleRows(await fetchWholesaleOrdersRange(from, to));
+
+// 卸先(customer)の冷凍牡蠣は牡蠣在庫に連動させるため、その日の全部の注文の合計をoyster_ordersに書く(0なら消す)。
+// 本町店など卸先以外は自分の牡蠣の発注欄があるので触らない。
+async function wsSyncOysterForDay(store, date) {
+  if (!store || !store.customer || !date) return;
+  const rows = await fetchWholesaleOrdersOfDay(store.slug, date);
+  const boxes = { mixed: 0, s: 0, m: 0 };
+  rows.forEach((r) =>
+    (r.items || []).forEach((it) => {
+      const p = WHOLESALE_PRODUCTS.find((x) => x.code === it.code);
+      if (p && p.stock) boxes[p.stock] += Number(it.qty) || 0;
+    })
+  );
+  if (boxes.mixed + boxes.s + boxes.m > 0) {
+    const last = rows[rows.length - 1];
+    await saveOysterOrder({
+      storeSlug: store.slug,
+      storeName: store.name,
+      date,
+      mixedBoxes: boxes.mixed,
+      sBoxes: boxes.s,
+      mBoxes: boxes.m,
+      noOrder: false,
+      desiredTimeSlot: last.desired_time_slot,
+      shipTo: last.ship_to,
+    });
+  } else {
+    const { error } = await sb.from('oyster_orders').delete().eq('store_slug', store.slug).eq('order_date', date);
+    if (error) throw error;
+  }
+}
+
+// ---- 卸先・本町店の「商品の発注」欄(Amazonの注文画面のように、1回の発注ごとに注文履歴へ残す) ----
+// ・発注画面はいつも空から始まる(保存済みの注文を勝手に読み込まない)。同じ日に何回でも発注できる。
+// ・注文履歴は注文した日時の新しい順。各注文の「修正する」「キャンセルする」は配送日の締切まで(確認済みでも可、
+//   修正すると確認済みは外れる)。管理者ページ(bypassLock)は締切に関係なく操作できる。
+function mountWholesaleSection(container, store, options = {}) {
+  const bypassLock = !!options.bypassLock;
+  const category = 'wholesale';
+  const def = PRODUCT_DEFS[category];
+  const id = category;
+  const HISTORY_LIMIT = 20;
+  const isCustomer = !!store.customer;
+
+  container.insertAdjacentHTML(
+    'beforeend',
+    `
+    <div class="card card-${category}">
+      <h2>${def.label}の発注</h2>
+      <p class="hint">締切: ${deadlineRule(category, store.slug).deadlineLabel}</p>
+      <div class="field date-callout">
+        <label for="${id}-date"><span class="step-badge">1</span>配送希望日を選んでください</label>
+        <input type="date" id="${id}-date" value="${bypassLock ? todayStr() : earliestOrderableDate(category, store.slug)}">
+        <p class="hint">日付の欄をタップ(クリック)するとカレンダーが開きます。</p>
+        <p class="hint ws-day-info" id="${id}-dayinfo"></p>
+      </div>
+      <p id="${id}-deadline-msg" class="deadline-msg" style="display:none"></p>
+      <div id="${id}-fields">
+        ${def.fieldsHtml(id, store)}
+        <button id="${id}-submitBtn" class="primary">この内容で発注する</button>
+        <button id="${id}-cancelBtn" class="secondary" style="display:none"></button>
+      </div>
+      <p id="${id}-msg" class="msg"></p>
+    </div>`
+  );
+
+  def.bindFields(id, store);
+  const dateInput = document.getElementById(`${id}-date`);
+  const msgEl = document.getElementById(`${id}-msg`);
+  const deadlineMsgEl = document.getElementById(`${id}-deadline-msg`);
+  const dayInfoEl = document.getElementById(`${id}-dayinfo`);
+  const fieldsEl = document.getElementById(`${id}-fields`);
+  const submitBtn = document.getElementById(`${id}-submitBtn`);
+  fieldsEl.dataset.bypass = bypassLock ? '1' : '';
+  fieldsEl.dataset.stockExisting = '{}';
+
+  // 注文履歴は「この内容で発注する」の下(右の列)に置く。修正・キャンセルは各注文のカードの中で行う。
+  msgEl.insertAdjacentHTML(
+    'afterend',
+    `<div class="ws-history">
+      <h3 class="wholesale-heading">注文履歴</h3>
+      <p class="hint wholesale-step-hint">注文した日時の新しい順です。配送日の締切まで、各注文の「修正する」「キャンセルする」で直せます。</p>
+      <div id="${id}-history">読み込み中…</div>
+    </div>`
+  );
+  const historyEl = document.getElementById(`${id}-history`);
+
+  let historyRows = [];
+  let editingId = null; // カードの中で修正中の注文のid
+  let cardMsg = { id: null, text: '', kind: '' }; // カードの中に出すメッセージ
+
+  const canChange = (orderDate) => bypassLock || !isPastDeadline(orderDate, category, store.slug);
+
+  function setMsg(text, kind) {
+    msgEl.textContent = text;
+    msgEl.className = kind ? `msg msg-${kind}` : 'msg';
+  }
+
+  function applyLockState() {
+    const date = dateInput.value;
+    const locked = !!date && !bypassLock && isPastDeadline(date, category, store.slug);
+    fieldsEl.querySelectorAll('input, textarea, select').forEach((el) => {
+      el.disabled = locked;
+    });
+    if (def.applyExtraFieldState) def.applyExtraFieldState(id);
+    submitBtn.disabled = locked;
+    if (locked) {
+      deadlineMsgEl.textContent = `締切(${formatDeadlineJp(date, category, store.slug)})を過ぎているため、この日の発注はできません。別の日を選んでください。`;
+      deadlineMsgEl.style.display = '';
+    } else {
+      deadlineMsgEl.style.display = 'none';
+    }
+    return locked;
+  }
+
+  function refreshDayInfo() {
+    const date = dateInput.value;
+    const sameDay = historyRows.filter((r) => r.order_date === date);
+    dayInfoEl.textContent = sameDay.length
+      ? `この日にはすでに注文が${sameDay.length}件あります(下の注文履歴で確認・修正できます)。追加で注文した分は、まとめてお送りします。`
+      : '';
+  }
+
+  // ---- 注文履歴のカードの中の修正欄 ----
+  // 商品の追加先に出せる商品(休止中・混合の休止・卸先以外の冷凍牡蠣は出さない)。
+  function editableProducts(orderDate) {
+    return WHOLESALE_PRODUCTS.filter((p) => {
+      if (p.suspended) return false;
+      if (p.stock && !isCustomer) return false;
+      if (p.stock === 'mixed' && orderDate >= MIXED_SUSPENDED_FROM) return false;
+      return true;
+    });
+  }
+
+  function editorItemRowHtml(code, qty) {
+    const p = WHOLESALE_PRODUCTS.find((x) => x.code === code);
+    const name = p ? p.name : code;
+    const unit = p ? p.unit : '';
+    return `<tr data-code="${escapeHtml(code)}">
+        <td>${escapeHtml(name)}</td>
+        <td class="ws-edit-qty"><input type="number" min="0" inputmode="decimal" value="${escapeHtml(qty)}" aria-label="${escapeHtml(
+      name
+    )}の数量"><span>${escapeHtml(unit)}</span></td>
+        <td><button type="button" class="js-ed-remove" aria-label="この商品を消す">×</button></td>
+      </tr>`;
+  }
+
+  function editorHtml(r) {
+    const slot = r.desired_time_slot || '指定なし';
+    const shipTo = r.ship_to || '';
+    const products = editableProducts(r.order_date);
+    return `<div class="ws-editor" data-id="${r.id}">
+        <p class="ws-editor-title">✎ この注文を修正しています</p>
+        <div class="field">
+          <label>お届け希望日</label>
+          <input type="date" class="js-ed-date" value="${r.order_date}">
+        </div>
+        <table class="wholesale-cart-table ws-edit-table">
+          <thead><tr><th>商品</th><th>数量</th><th></th></tr></thead>
+          <tbody class="js-ed-items">${(r.items || []).map((it) => editorItemRowHtml(it.code, it.qty)).join('')}</tbody>
+        </table>
+        <div class="ws-edit-add">
+          <select class="js-ed-product">
+            <option value="">商品を追加する…</option>
+            ${products.map((p) => `<option value="${p.code}">${escapeHtml(p.name)}</option>`).join('')}
+          </select>
+          <input type="number" class="js-ed-addqty" min="0" inputmode="decimal" placeholder="数量">
+          <button type="button" class="js-ed-add">追加</button>
+        </div>
+        ${
+          isCustomer
+            ? `<div class="field">
+                <label>希望時間帯</label>
+                <select class="js-ed-slot">${TIME_SLOT_OPTIONS.map(
+                  (t) => `<option value="${escapeHtml(t)}"${t === slot ? ' selected' : ''}>${escapeHtml(t)}</option>`
+                ).join('')}</select>
+              </div>
+              <div class="field">
+                <label>送り先</label>
+                <select class="js-ed-shipmode">
+                  <option value="usual"${shipTo ? '' : ' selected'}>${WS_SHIP_TO_USUAL}(登録の住所)</option>
+                  <option value="other"${shipTo ? ' selected' : ''}>別の送り先(取引先への直送など)</option>
+                </select>
+                <textarea class="js-ed-shipother" rows="3" style="${shipTo ? '' : 'display:none;'}margin-top:6px"
+                  placeholder="お名前(店名)・郵便番号・住所・電話番号">${escapeHtml(shipTo)}</textarea>
+              </div>`
+            : ''
+        }
+        <div class="field">
+          <label>備考(任意)</label>
+          <textarea class="js-ed-note" rows="2">${escapeHtml(r.note || '')}</textarea>
+        </div>
+        <p class="msg js-ed-msg"></p>
+        <div class="ws-history-actions">
+          <button type="button" class="primary js-ed-save">この内容で修正する</button>
+          <button type="button" class="secondary js-ed-stop">修正をやめる</button>
+        </div>
+      </div>`;
+  }
+
+  function bindEditor(r, li) {
+    const ed = li.querySelector('.ws-editor');
+    const itemsEl = ed.querySelector('.js-ed-items');
+    const edMsg = ed.querySelector('.js-ed-msg');
+    const showErr = (text) => {
+      edMsg.textContent = text;
+      edMsg.className = 'msg msg-error js-ed-msg';
+    };
+    itemsEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('.js-ed-remove');
+      if (btn) btn.closest('tr').remove();
+    });
+    const shipMode = ed.querySelector('.js-ed-shipmode');
+    if (shipMode)
+      shipMode.addEventListener('change', () => {
+        ed.querySelector('.js-ed-shipother').style.display = shipMode.value === 'other' ? '' : 'none';
+      });
+    ed.querySelector('.js-ed-add').addEventListener('click', () => {
+      const code = ed.querySelector('.js-ed-product').value;
+      const qtyEl = ed.querySelector('.js-ed-addqty');
+      const qty = Number(qtyEl.value);
+      if (!code) return showErr('追加する商品を選んでください。');
+      if (!qtyEl.value.trim() || !Number.isFinite(qty) || qty <= 0) return showErr('追加する数量を入力してください。');
+      const existing = itemsEl.querySelector(`tr[data-code="${CSS.escape(code)}"] input`);
+      if (existing) existing.value = String((Number(existing.value) || 0) + qty);
+      else itemsEl.insertAdjacentHTML('beforeend', editorItemRowHtml(code, qty));
+      ed.querySelector('.js-ed-product').value = '';
+      qtyEl.value = '';
+      edMsg.textContent = '';
+      edMsg.className = 'msg js-ed-msg';
+    });
+    ed.querySelector('.js-ed-stop').addEventListener('click', () => {
+      editingId = null;
+      renderHistory();
+    });
+    ed.querySelector('.js-ed-save').addEventListener('click', () => saveEdit(r, ed, showErr));
+  }
+
+  async function saveEdit(before, ed, showErr) {
+    const date = ed.querySelector('.js-ed-date').value;
+    if (!date) return showErr('お届け希望日を選んでください。');
+    if (!canChange(date)) return showErr(`締切(${formatDeadlineJp(date, category, store.slug)})を過ぎた日には変えられません。`);
+    const items = [];
+    for (const tr of ed.querySelectorAll('.js-ed-items tr')) {
+      const p = WHOLESALE_PRODUCTS.find((x) => x.code === tr.dataset.code);
+      const raw = tr.querySelector('input').value.trim();
+      const qty = Number(raw);
+      const name = p ? p.name : tr.dataset.code;
+      if (!raw || !Number.isFinite(qty) || qty < 0) return showErr(`${name}の数量を入れてください(消すときは×を押してください)。`);
+      if (qty === 0) continue;
+      if (p && p.stock && !Number.isInteger(qty)) return showErr(`${name}のケース数は整数で入れてください。`);
+      const old = (before.items || []).find((x) => x.code === tr.dataset.code);
+      items.push({ code: tr.dataset.code, name: p ? p.name : old ? old.name : tr.dataset.code, unit: p ? p.unit : old ? old.unit : '', qty });
+    }
+    if (!items.length)
+      return showErr('商品がありません。注文をやめる場合は「修正をやめる」を押してから「キャンセルする」を押してください。');
+    const note = ed.querySelector('.js-ed-note').value.trim();
+    let delivery = { enabled: false, desiredTimeSlot: '', shipTo: '' };
+    if (isCustomer) {
+      const slot = ed.querySelector('.js-ed-slot').value;
+      const mode = ed.querySelector('.js-ed-shipmode').value;
+      const other = ed.querySelector('.js-ed-shipother').value.trim();
+      if (mode === 'other' && !other) return showErr('別の送り先のお名前・住所・電話番号を入れてください。');
+      delivery = { enabled: true, desiredTimeSlot: slot && slot !== '指定なし' ? slot : '', shipTo: mode === 'other' ? other : '' };
+    }
+    const content = wholesaleContentText(items, note, delivery);
+    if (date === before.order_date && content === (before.content || '')) {
+      editingId = null;
+      cardMsg = { id: before.id, text: '内容が変わっていないため、修正はしていません。', kind: '' };
+      renderHistory();
+      return;
+    }
+    const saveBtn = ed.querySelector('.js-ed-save');
+    saveBtn.disabled = true;
+    saveBtn.textContent = '保存中…';
+    try {
+      const saved = await updateWholesaleOrderById(before.id, {
+        storeSlug: store.slug,
+        storeName: store.name,
+        date,
+        items,
+        content,
+        note,
+        desiredTimeSlot: delivery.desiredTimeSlot,
+        shipTo: delivery.shipTo,
+      });
+      await wsSyncOysterForDay(store, before.order_date);
+      if (before.order_date !== date) await wsSyncOysterForDay(store, date);
+      notifyWholesaleOrder({ storeSlug: store.slug, date, orderId: saved.id, action: 'updated' });
+      editingId = null;
+      cardMsg = { id: saved.id, text: `✓ ${formatDateJp(date)}着の注文を修正しました。`, kind: 'success' };
+      await loadHistory(saved.id);
+    } catch (e) {
+      console.error(e);
+      saveBtn.disabled = false;
+      saveBtn.textContent = 'この内容で修正する';
+      showErr('修正に失敗しました。通信状況を確認してもう一度お試しください。');
+    }
+  }
+
+  function renderHistory(highlightId) {
+    if (!historyRows.length) {
+      historyEl.innerHTML = '<p class="hint">まだ注文がありません。</p>';
+      return;
+    }
+    historyEl.innerHTML = `<ul class="ws-history-list">${historyRows
+      .map((r) => {
+        const changeable = canChange(r.order_date);
+        const isEditing = editingId === r.id && changeable;
+        const status = r.confirmed_at
+          ? `<span class="confirm-badge confirmed">✓ カタクチ商店 確認済み</span>`
+          : `<span class="confirm-badge pending">受付確認中</span>`;
+        const created = r.created_at || r.updated_at;
+        const edited =
+          r.updated_at && created && new Date(r.updated_at) - new Date(created) > 60000
+            ? `<span class="ws-history-edited">(${formatDateTimeJp(r.updated_at)} 修正)</span>`
+            : '';
+        const note =
+          cardMsg.id === r.id && cardMsg.text
+            ? `<p class="msg${cardMsg.kind ? ` msg-${cardMsg.kind}` : ''} ws-card-msg">${escapeHtml(cardMsg.text)}</p>`
+            : '';
+        const actions = changeable
+          ? `<div class="ws-history-actions">
+              <button type="button" class="secondary js-ws-edit" data-id="${r.id}">修正する</button>
+              <button type="button" class="secondary ws-danger js-ws-cancel" data-id="${r.id}">キャンセルする</button>
+            </div>`
+          : `<p class="hint ws-history-locked">締切を過ぎたため、修正・キャンセルはできません。必要な場合はカタクチ商店にご連絡ください。</p>`;
+        return `<li class="ws-history-item${r.id === highlightId ? ' ws-history-new' : ''}${isEditing ? ' ws-history-editing' : ''}" data-id="${r.id}">
+            <div class="ws-history-head">
+              <span>注文日時 <strong>${formatDateTimeJp(created)}</strong>${edited}</span>
+              <span>お届け希望日 <strong>${formatDateJp(r.order_date)}</strong></span>
+            </div>
+            ${
+              isEditing
+                ? editorHtml(r)
+                : `${status}${note}<div class="ws-history-body">${escapeHtml(r.content).replace(/\n/g, '<br>')}</div>${actions}`
+            }
+          </li>`;
+      })
+      .join('')}</ul>`;
+    const editingLi = editingId && historyEl.querySelector(`li[data-id="${CSS.escape(editingId)}"] .ws-editor`);
+    if (editingLi) bindEditor(historyRows.find((r) => r.id === editingId), editingLi.closest('li'));
+    historyEl.querySelectorAll('.js-ws-edit').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        editingId = btn.dataset.id;
+        cardMsg = { id: null, text: '', kind: '' };
+        renderHistory();
+        const li = historyEl.querySelector(`li[data-id="${CSS.escape(editingId)}"]`);
+        if (li) li.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      })
+    );
+    historyEl.querySelectorAll('.js-ws-cancel').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        const row = historyRows.find((r) => r.id === btn.dataset.id);
+        if (row) cancelOrder(row, btn);
+      })
+    );
+  }
+
+  async function loadHistory(highlightId) {
+    try {
+      historyRows = await fetchWholesaleHistoryByStore(store.slug, HISTORY_LIMIT);
+      renderHistory(highlightId);
+      refreshDayInfo();
+    } catch (e) {
+      console.error(e);
+      historyEl.innerHTML = '<p class="msg-error">注文履歴の読み込みに失敗しました。</p>';
+    }
+  }
+
+  async function cancelOrder(row, btn) {
+    if (!canChange(row.order_date)) return;
+    if (
+      !confirm(
+        `この注文をキャンセルします。よろしいですか？\n\n注文日時: ${formatDateTimeJp(row.created_at || row.updated_at)}\n` +
+          `お届け希望日: ${formatDateJp(row.order_date)}\n\n${row.content}`
+      )
+    )
+      return;
+    btn.disabled = true;
+    btn.textContent = 'キャンセル中…';
+    try {
+      // 中身を通知に載せるため、消す前に通知する。
+      await notifyWholesaleOrder({ storeSlug: store.slug, date: row.order_date, orderId: row.id, action: 'cancelled' });
+      await deleteWholesaleOrderById(row.id);
+      await wsSyncOysterForDay(store, row.order_date);
+      if (editingId === row.id) editingId = null;
+      cardMsg = { id: null, text: '', kind: '' };
+      await loadHistory();
+      historyEl.insertAdjacentHTML(
+        'afterbegin',
+        `<p class="msg msg-success ws-card-msg">${formatDateJp(row.order_date)}着の注文(${formatDateTimeJp(
+          row.created_at || row.updated_at
+        )})をキャンセルしました。</p>`
+      );
+    } catch (e) {
+      console.error(e);
+      btn.disabled = false;
+      btn.textContent = 'キャンセルする';
+      alert('キャンセルに失敗しました。通信状況を確認してもう一度お試しください。');
+    }
+  }
+
+  dateInput.addEventListener('change', () => {
+    setMsg('', '');
+    applyLockState();
+    refreshDayInfo();
+  });
+
+  submitBtn.addEventListener('click', async () => {
+    const date = dateInput.value;
+    if (!date) {
+      setMsg('配送希望日を選んでください。', 'error');
+      return;
+    }
+    if (applyLockState()) {
+      setMsg(`締切(${formatDeadlineJp(date, category, store.slug)})を過ぎているため発注できません。`, 'error');
+      return;
+    }
+    submitBtn.disabled = true;
+    setMsg('送信中…', '');
+    try {
+      if (def.stockBoxesOfRow) await refreshKakiAvailable();
+      const values = def.readValue(id);
+      const payload = { storeSlug: store.slug, storeName: store.name, date, ...values };
+      // 同じ日にすでに注文があるときは、追加でよいか確かめる(送れていないと思って何度も押すのを防ぐ)。
+      if (!bypassLock) {
+        const sameDay = await fetchWholesaleOrdersOfDay(store.slug, date);
+        const same = sameDay.find((r) => (r.content || '') === (values.content || ''));
+        if (same) {
+          if (
+            !confirm(
+              `${formatDateJp(date)}着で、同じ内容の注文をすでに受け付けています(注文日時 ${formatDateTimeJp(
+                same.created_at || same.updated_at
+              )})。\n\nもう1件、同じ注文を追加しますか？\n(1回目の注文は受け付けているので、追加しない場合は「キャンセル」を押してください)`
+            )
+          ) {
+            setMsg('追加の注文はしていません。受け付け済みの注文は下の「注文履歴」で確認できます。', '');
+            return;
+          }
+        } else if (
+          sameDay.length &&
+          !confirm(
+            `${formatDateJp(date)}着の注文が、すでに${sameDay.length}件あります。\n\n今回の内容を追加で注文しますか？\n(同じ日の注文はまとめてお送りします)`
+          )
+        ) {
+          setMsg('追加の注文はしていません。', '');
+          return;
+        }
+      }
+      const saved = await insertWholesaleOrder(payload);
+      await wsSyncOysterForDay(store, date);
+      notifyWholesaleOrder({ storeSlug: store.slug, date, orderId: saved.id, action: 'placed' });
+      def.clearValue(id);
+      setMsg(`✓ ${formatDateJp(date)}着の注文を受け付けました。内容は下の「注文履歴」で確認・修正できます。`, 'success');
+      msgEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      cardMsg = { id: null, text: '', kind: '' };
+      await loadHistory(saved.id);
+    } catch (e) {
+      console.error(e);
+      setMsg(e.userMessage || '送信に失敗しました。通信状況を確認してもう一度お試しください。', 'error');
+    } finally {
+      applyLockState();
+    }
+  });
+
+  applyLockState();
+  loadHistory();
+  if (def.stockBoxesOfRow) refreshKakiAvailable().then(() => applyLockState());
 }
 
 const app = document.getElementById('app');
@@ -1498,7 +2029,9 @@ async function renderOrderPage(slug) {
     </div>`;
 
   const page = app.querySelector('.page');
-  store.categories.forEach((category) => mountProductSection(page, store, category));
+  store.categories.forEach((category) =>
+    category === 'wholesale' ? mountWholesaleSection(page, store) : mountProductSection(page, store, category)
+  );
 }
 
 function renderParentOrderPage() {
@@ -1528,7 +2061,11 @@ function renderParentOrderPage() {
     sectionsEl.innerHTML = '';
     const store = findStore(select.value);
     if (!store) return;
-    store.categories.forEach((category) => mountProductSection(sectionsEl, store, category, { bypassLock: true }));
+    store.categories.forEach((category) =>
+      category === 'wholesale'
+        ? mountWholesaleSection(sectionsEl, store, { bypassLock: true })
+        : mountProductSection(sectionsEl, store, category, { bypassLock: true })
+    );
   });
 }
 
@@ -1981,7 +2518,7 @@ async function renderAdminPage(slug) {
           const truckProductStores = productOrderStores().filter((st) => st.shipping !== 'courier');
           if ((slug === 'haiso-juchu' || slug === 'katakuchi') && category === 'pizza') {
             if (truckProductStores.length) {
-              const productRows = (await fetchWholesaleOrdersRange(from, to)).filter((r) =>
+              const productRows = (await fetchWholesaleOrdersRangeMerged(from, to)).filter((r) =>
                 truckProductStores.some((st) => st.slug === r.store_slug)
               );
               rows = rows.concat(productRows);
@@ -2011,7 +2548,7 @@ async function renderAdminPage(slug) {
 
       let wholesaleSection = '';
       if (slug === 'katakuchi' && WHOLESALE_STORES.length > 0) {
-        const rows = await fetchWholesaleOrdersRange(from, to);
+        const rows = await fetchWholesaleOrdersRangeMerged(from, to);
         rows.forEach((r) => {
           wholesaleRowsByKey[`${r.order_date}__${r.store_slug}`] = r;
         });

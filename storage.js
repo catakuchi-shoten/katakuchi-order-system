@@ -283,6 +283,105 @@ async function fetchWholesaleOrdersRange(from, to) {
   return data || [];
 }
 
+// ---- 卸先受注: 1回の発注ごとに1件(2026-12-14〜) ----
+// 同じ取引先・同じ配送日に何回でも発注できる(Amazonの注文履歴のように1件ずつ残し、履歴から修正・キャンセルする)。
+// 発送は同じ日の分をまとめて送るので、集計画面・納品書・牡蠣在庫(oyster_orders)は「取引先×配送日」で合計する
+// (合計はapp.jsのmergeWholesaleRows・wsSyncOysterForDay)。上の store_slug+order_date で読む・確認済みにする関数は
+// 「その日の全部の注文」が対象になる。
+
+function wholesaleOrderFields({ storeSlug, storeName, date, items, content, note, desiredTimeSlot, shipTo }) {
+  return {
+    store_slug: storeSlug,
+    store_name: storeName,
+    order_date: date,
+    items,
+    content,
+    note: note || '',
+    desired_time_slot: desiredTimeSlot || null,
+    ship_to: shipTo || null,
+    confirmed_at: null,
+    updated_at: new Date().toISOString(),
+  };
+}
+
+async function insertWholesaleOrder(values) {
+  assertClient();
+  const { data, error } = await sb
+    .from('wholesale_orders')
+    .insert({ ...wholesaleOrderFields(values), created_at: new Date().toISOString() })
+    .select()
+    .single();
+  if (error) throw error;
+  return data;
+}
+
+// 修正すると「確認済み」は外れる(カタクチ商店が見直す合図)。
+async function updateWholesaleOrderById(id, values) {
+  assertClient();
+  const { data, error } = await sb.from('wholesale_orders').update(wholesaleOrderFields(values)).eq('id', id).select();
+  if (error) throw error;
+  if (!data || data.length === 0) throw new Error('修正できませんでした(注文が見つかりません)');
+  return data[0];
+}
+
+async function fetchWholesaleOrderById(id) {
+  assertClient();
+  const { data, error } = await sb.from('wholesale_orders').select('*').eq('id', id).maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
+async function deleteWholesaleOrderById(id) {
+  assertClient();
+  const { data, error } = await sb.from('wholesale_orders').delete().eq('id', id).select();
+  if (error) throw error;
+  if (!data || data.length === 0) throw new Error('キャンセルできませんでした(注文が見つかりません)');
+  return data[0];
+}
+
+async function fetchWholesaleOrdersOfDay(storeSlug, date) {
+  assertClient();
+  const { data, error } = await sb
+    .from('wholesale_orders')
+    .select('*')
+    .eq('store_slug', storeSlug)
+    .eq('order_date', date)
+    .order('created_at', { ascending: true });
+  if (error) throw error;
+  return data || [];
+}
+
+// 注文履歴(注文した日時の新しい順)。
+async function fetchWholesaleHistoryByStore(storeSlug, limit) {
+  assertClient();
+  const { data, error } = await sb
+    .from('wholesale_orders')
+    .select('*')
+    .eq('store_slug', storeSlug)
+    .order('created_at', { ascending: false })
+    .limit(limit);
+  if (error) throw error;
+  return data || [];
+}
+
+// 卸先の注文1件についてDiscordへ通知する。action: 'placed'(新しい注文)|'updated'(修正)|'cancelled'(キャンセル)。
+// キャンセルは、Edge Functionが中身を読めるよう、削除する前に呼んで待つ。
+async function notifyWholesaleOrder({ storeSlug, date, orderId, action }) {
+  try {
+    await fetch(`${SUPABASE_URL}/functions/v1/notify-order-placed`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+        apikey: SUPABASE_ANON_KEY,
+      },
+      body: JSON.stringify({ storeSlug, date, category: 'wholesale', orderId, action }),
+    });
+  } catch (e) {
+    console.error('notifyWholesaleOrder failed', e);
+  }
+}
+
 // ---- 卸先(取引先) ----
 
 async function fetchWholesaleCustomers() {

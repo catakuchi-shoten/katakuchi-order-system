@@ -886,6 +886,173 @@
   .wholesale-kg:empty {
     display: none;
   }
+  /* 卸先・本町店の注文履歴(2026-12-14〜 Amazonの注文履歴のように1回の発注ごとに1件) */
+  .ws-history {
+    margin-top: 22px;
+  }
+  .ws-history-list {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .ws-history-item {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    background: #fff;
+  }
+  .ws-history-item.ws-history-new {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 2px rgba(13, 107, 88, 0.15);
+  }
+  .ws-history-item.ws-history-editing {
+    border-color: #d99a00;
+    box-shadow: 0 0 0 2px rgba(217, 154, 0, 0.2);
+  }
+  .ws-history-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 4px 12px;
+    padding: 8px 12px;
+    background: #f4f4f0;
+    border-bottom: 1px solid var(--border);
+    font-size: 12.5px;
+    color: var(--hint);
+  }
+  .ws-history-head strong {
+    color: var(--text);
+    font-size: 13.5px;
+  }
+  .ws-history-edited {
+    margin-left: 4px;
+  }
+  .ws-history-item .confirm-badge {
+    margin: 10px 12px 0;
+  }
+  .ws-history-body {
+    padding: 8px 12px 10px;
+    font-size: 15px;
+    font-weight: 700;
+    line-height: 1.6;
+  }
+  .ws-history-actions {
+    display: flex;
+    gap: 8px;
+    padding: 0 12px 12px;
+  }
+  .ws-history-actions button {
+    flex: 1;
+    margin: 0;
+    padding: 10px 8px;
+    font-size: 14px;
+  }
+  .ws-history-actions button.js-ws-edit {
+    color: var(--primary);
+    border-color: var(--primary);
+  }
+  .ws-history-actions button:disabled {
+    opacity: 0.55;
+  }
+  .ws-history-actions button.ws-danger {
+    color: var(--danger);
+    border-color: #e3b4b4;
+  }
+  .ws-history-locked {
+    padding: 0 12px 12px;
+    margin: 0;
+  }
+  .ws-editor {
+    padding: 10px 12px 2px;
+    background: #fffbeb;
+  }
+  .ws-editor-title {
+    margin: 0 0 8px;
+    font-weight: 700;
+    color: #8a5a00;
+  }
+  .ws-editor .field {
+    margin-bottom: 10px;
+  }
+  .ws-editor .field > label {
+    display: block;
+    font-size: 13px;
+    font-weight: 700;
+    margin-bottom: 4px;
+  }
+  .ws-editor input[type="date"],
+  .ws-editor select,
+  .ws-editor textarea {
+    width: 100%;
+    box-sizing: border-box;
+  }
+  .ws-edit-table {
+    margin-bottom: 8px;
+    background: #fff;
+  }
+  .ws-edit-qty {
+    white-space: nowrap;
+  }
+  .ws-edit-qty input {
+    width: 64px;
+    padding: 6px;
+    font-size: 15px;
+    margin-right: 4px;
+  }
+  .ws-edit-add {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 12px;
+  }
+  .ws-edit-add select {
+    flex: 1;
+    min-width: 0;
+  }
+  .ws-edit-add input {
+    width: 64px;
+    padding: 6px;
+  }
+  .ws-edit-add button {
+    padding: 6px 12px;
+    border: 1px solid var(--primary);
+    color: var(--primary);
+    background: #fff;
+    border-radius: 8px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .ws-editor .ws-history-actions {
+    padding: 0 0 12px;
+  }
+  .ws-editor .ws-history-actions button.primary {
+    margin: 0;
+  }
+  .ws-editor .ws-history-actions button.js-ed-stop {
+    color: var(--hint);
+    border-color: var(--border);
+  }
+  .ws-card-msg {
+    margin: 8px 12px 0;
+  }
+  .ws-edit-banner {
+    margin: 0 0 10px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: #fff6dd;
+    border: 1px solid #f0d58a;
+    font-size: 13.5px;
+    line-height: 1.6;
+  }
+  .ws-day-info:empty {
+    display: none;
+  }
+  .ws-day-info {
+    color: #8a5a00;
+    font-weight: 700;
+  }
   .wholesale-suspended {
     display: inline-block;
     margin-left: 6px;
@@ -1120,7 +1287,7 @@
 </head>
 <body>
 <div id="app"></div>
-<script src="storage.js?v=202612142100"></script>
-<script src="app.js?v=202612142100"></script>
+<script src="storage.js?v=202612151000"></script>
+<script src="app.js?v=202612151000"></script>
 </body>
 </html>
