@@ -44,7 +44,7 @@ Deno.serve(async (req) => {
     return new Response("method not allowed", { status: 405, headers: CORS_HEADERS });
   }
 
-  let body: { storeSlug?: string; date?: string; category?: string };
+  let body: { storeSlug?: string; date?: string; category?: string; isUpdate?: boolean };
   try {
     body = await req.json();
   } catch {
@@ -79,7 +79,7 @@ Deno.serve(async (req) => {
   }
 
   if (isWholesale) {
-    return await notifyWholesale(supabase, target, storeSlug, date);
+    return await notifyWholesale(supabase, target, storeSlug, date, body.isUpdate === true);
   }
 
   const { data: order, error: orderError } = await supabase
@@ -130,6 +130,9 @@ async function notifyWholesale(
   target: { webhook_url: string; mention_role_id: string | null },
   storeSlug: string,
   date: string,
+  // 同じ日の発注を上書きした(=変更)とき。クライアントからの申告だが、通知の見出しを変えるだけで
+  // 内容はDBの値を読み直すので、偽装されても困ることはない。
+  isUpdate = false,
 ) {
   const { data: order, error } = await supabase
     .from("wholesale_orders")
@@ -157,7 +160,9 @@ async function notifyWholesale(
   const who = customer ? `**${order.store_name} 様**(卸先)` : `**${order.store_name}**`;
   const dateLabel = date.slice(5).replace("-", "/");
   const mention = target.mention_role_id ? `<@&${target.mention_role_id}> ` : "";
-  const text = `${mention}${who}から商品の発注が入りました(配送希望日 ${dateLabel})\n${order.content}`;
+  const text = isUpdate
+    ? `${mention}【変更】${who}の発注が変更されました(配送希望日 ${dateLabel}・変更後の内容)\n${order.content}`
+    : `${mention}${who}から商品の発注が入りました(配送希望日 ${dateLabel})\n${order.content}`;
 
   const res = await fetch(target.webhook_url, {
     method: "POST",
