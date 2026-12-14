@@ -1,5 +1,6 @@
 -- 卸先(牡蠣・ピザ生地などの取引先)の受注。カタクチ商店のピザ集計ページにだけ表示する。
 -- items は [{code, name, unit, qty}] の配列、content は表示・納品明細書用に整形した文字列。
+-- ※2026-12-14〜 1回の発注ごとに1件(同じ日に何件でも)。変更は wholesale_orders_multi.sql。下の unique は外した。
 -- 冷凍牡蠣(S/M/無選別)の数量は、牡蠣在庫に連動させるため oyster_orders にも同じ
 -- store_slug・order_date で書き込む(アプリ側で保存・削除のたびに同期する)。
 create table if not exists wholesale_orders (
