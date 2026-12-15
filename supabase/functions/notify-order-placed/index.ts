@@ -26,6 +26,9 @@ const STORE_NAMES: Record<string, string> = {
 // order_dateを「着希望日」として受け付ける店舗(app.jsのDESIRED_ARRIVAL_STORE_SLUGSと合わせる)。
 // それ以外の店舗のorder_dateは発注画面の表記どおり「発注日」として通知する。
 const DESIRED_ARRIVAL_STORE_SLUGS = new Set(["choinomi-takahashi"]);
+// 牡蠣をkgで発注する店舗(app.jsのKG_ORDER_STORE_SLUGSと同じ)。DBはケース数(kg÷15)なのでkgに戻して通知する。
+const KG_ORDER_STORE_SLUGS = new Set(["kaki-rokko-honmachi"]);
+const kgOf = (cases: unknown) => Math.round((Number(cases) || 0) * 15 * 10) / 10;
 
 const TIME_SLOT_SUFFIX = (slot: string | null) => (slot ? `(${slot})` : "");
 
@@ -108,7 +111,9 @@ Deno.serve(async (req) => {
     `${mention}**${storeName}**から発注が入りました(${
       DESIRED_ARRIVAL_STORE_SLUGS.has(storeSlug) ? "着希望日" : "発注日"
     } ${dateLabel}${TIME_SLOT_SUFFIX(order.desired_time_slot)})${shipToLine}\n` +
-    `混合:${order.mixed_boxes} / S:${order.s_boxes} / M:${order.m_boxes}`;
+    (KG_ORDER_STORE_SLUGS.has(storeSlug)
+      ? `S:${kgOf(order.s_boxes)}kg / M:${kgOf(order.m_boxes)}kg`
+      : `混合:${order.mixed_boxes} / S:${order.s_boxes} / M:${order.m_boxes}`);
 
   const res = await fetch(target.webhook_url, {
     method: "POST",
