@@ -53,6 +53,13 @@ const OYSTER_STORES = STORES.filter((s) => s.categories.includes('oyster'));
 const WHOLESALE_STORES = STORES.filter((s) => s.customer);
 const STORES_BY_CATEGORY = { pizza: PIZZA_STORES, oyster: OYSTER_STORES, wholesale: WHOLESALE_STORES };
 const productOrderStores = () => STORES.filter((s) => s.categories.includes('wholesale'));
+// 牡蠣をkg(1kg単位)で発注する店舗(2026-12-15 庄子さん決定: 本町店はS・Mをkgだけで発注。小分けは拓人)。
+// DBにはほかの店舗と同じケース数(kg÷15、小数になる)で保存するので、在庫の計算はそのまま使える。
+// 画面・集計では端数をkgで見せる(formatCaseQty / formatOysterStoreQty)。
+const KG_ORDER_STORE_SLUGS = new Set(['kaki-rokko-honmachi']);
+const KG_ORDER_MAX = 150;
+const KG_PER_CASE = 15;
+const isKgOrderStore = (slug) => KG_ORDER_STORE_SLUGS.has(slug);
 // 宅配便発送(トラック配送に載らない)店舗のslug一覧。牡蠣在庫管理・受注集計のどちらでも、
 // 「配送」扱いの集計から除いて「宅配発送」として別枠にするために使う。
 const COURIER_STORE_SLUGS = new Set(STORES.filter((s) => s.shipping === 'courier').map((s) => s.slug));
@@ -333,6 +340,11 @@ function assertWithinStockLimit(id, boxes) {
   });
 }
 
+// 牡蠣の発注欄がkg入力(kgで発注する店舗)か。fieldsHtmlで目印のhidden要素を置いている。
+function oysterInputIsKg(id) {
+  return !!document.getElementById(`${id}-kgUnit`);
+}
+
 // 商品カテゴリごとの入力欄・保存/取得ロジックの定義。pizzaは自由記述のcontent、oysterはケース数の3項目。
 const PRODUCT_DEFS = {
   pizza: {
@@ -393,7 +405,33 @@ const PRODUCT_DEFS = {
     deadlineDaysBefore: 1,
     skipNonBusinessDays: false,
     deadlineLabel: '前日 6:00',
-    fieldsHtml: (id) => `
+    fieldsHtml: (id, store) =>
+      store && isKgOrderStore(store.slug)
+        ? `
+      <input type="hidden" id="${id}-kgUnit" value="1">
+      <p class="hint" style="margin:-4px 0 10px;">S・Mとも1kg単位で発注できます(小分けして届けます)。</p>
+      <label class="checkbox-label">
+        <input type="checkbox" id="${id}-noOrder">
+        この日は発注なし
+      </label>
+      <p id="${id}-mixed-suspended-msg" style="display:none"></p>
+      <div class="field-row">
+        <div class="field" style="display:none">
+          <select id="${id}-mixed"><option value="0">0</option></select>
+          <div class="field-kg" id="${id}-mixed-kg"></div>
+        </div>
+        <div class="field">
+          <label for="${id}-s">Sサイズ(kg)</label>
+          <select id="${id}-s">${qtyOptionsHtml(KG_ORDER_MAX)}</select>
+          <div class="field-kg" id="${id}-s-kg"></div>
+        </div>
+        <div class="field">
+          <label for="${id}-m">Mサイズ(kg)</label>
+          <select id="${id}-m">${qtyOptionsHtml(KG_ORDER_MAX)}</select>
+          <div class="field-kg" id="${id}-m-kg"></div>
+        </div>
+      </div>`
+        : `
       <p class="hint" style="margin:-4px 0 10px;">1ケース=15kg</p>
       <label class="checkbox-label">
         <input type="checkbox" id="${id}-noOrder">
@@ -421,18 +459,21 @@ const PRODUCT_DEFS = {
       </div>`,
     readValue: (id) => {
       let noOrder = document.getElementById(`${id}-noOrder`).checked;
-      const mixedBoxes = noOrder ? 0 : Number(document.getElementById(`${id}-mixed`).value) || 0;
-      const sBoxes = noOrder ? 0 : Number(document.getElementById(`${id}-s`).value) || 0;
-      const mBoxes = noOrder ? 0 : Number(document.getElementById(`${id}-m`).value) || 0;
+      // kgで発注する店舗は、選んだkgをケース数(kg÷15)にして保存する。
+      const toBoxes = oysterInputIsKg(id) ? kgToCases : (v) => v;
+      const mixedBoxes = noOrder ? 0 : toBoxes(Number(document.getElementById(`${id}-mixed`).value) || 0);
+      const sBoxes = noOrder ? 0 : toBoxes(Number(document.getElementById(`${id}-s`).value) || 0);
+      const mBoxes = noOrder ? 0 : toBoxes(Number(document.getElementById(`${id}-m`).value) || 0);
       if (!noOrder && mixedBoxes === 0 && sBoxes === 0 && mBoxes === 0) noOrder = true;
       assertWithinStockLimit(id, { mixed: mixedBoxes, s: sBoxes, m: mBoxes });
       return { mixedBoxes, sBoxes, mBoxes, noOrder };
     },
     fillValue: (id, row) => {
       document.getElementById(`${id}-noOrder`).checked = !!(row && row.no_order);
-      document.getElementById(`${id}-mixed`).value = row ? row.mixed_boxes : 0;
-      document.getElementById(`${id}-s`).value = row ? row.s_boxes : 0;
-      document.getElementById(`${id}-m`).value = row ? row.m_boxes : 0;
+      const fromBoxes = oysterInputIsKg(id) ? (v) => Math.round(casesToKg(v)) : (v) => v;
+      document.getElementById(`${id}-mixed`).value = row ? fromBoxes(row.mixed_boxes) : 0;
+      document.getElementById(`${id}-s`).value = row ? fromBoxes(row.s_boxes) : 0;
+      document.getElementById(`${id}-m`).value = row ? fromBoxes(row.m_boxes) : 0;
     },
     clearValue: (id) => {
       document.getElementById(`${id}-noOrder`).checked = false;
@@ -452,13 +493,18 @@ const PRODUCT_DEFS = {
           el.value = 0;
         }
         // 在庫が残りわずかなサイズは、受け付けられる数より多い選択肢を選べなくする。
+        // (上限はケース数なので、kgで発注する店舗は選択肢のkgをケースにして比べる)
+        const isKg = oysterInputIsKg(id);
+        const toBoxes = isKg ? kgToCases : (v) => v;
         const limit = stockOrderLimit(id, k);
         [...el.options].forEach((o) => {
-          o.disabled = limit !== null && Number(o.value) > limit;
+          o.disabled = limit !== null && toBoxes(Number(o.value)) > limit + 1e-9;
         });
-        if (limit !== null && Number(el.value) > limit) el.value = limit;
+        if (limit !== null && toBoxes(Number(el.value)) > limit + 1e-9) {
+          el.value = isKg ? Math.floor(casesToKg(limit)) : limit;
+        }
         const kgEl = document.getElementById(`${id}-${k}-kg`);
-        kgEl.textContent = `${(Number(el.value) || 0) * 15}kg`;
+        kgEl.textContent = isKg ? '' : `${(Number(el.value) || 0) * 15}kg`;
       });
     },
     stockBoxesOfRow: (row) =>
@@ -469,9 +515,15 @@ const PRODUCT_DEFS = {
     recentText: (row) =>
       row.no_order
         ? '発注なし'
-        : `混${row.mixed_boxes}ケース / S${row.s_boxes}ケース / M${row.m_boxes}ケース<span class="recent-kg">混${
-            row.mixed_boxes * 15
-          }kg / S${row.s_boxes * 15}kg / M${row.m_boxes * 15}kg</span>${
+        : `${
+            isKgOrderStore(row.store_slug)
+              ? `S ${casesToKg(row.s_boxes)}kg / M ${casesToKg(row.m_boxes)}kg`
+              : `混${formatCaseQtyUnit(row.mixed_boxes)} / S${formatCaseQtyUnit(row.s_boxes)} / M${formatCaseQtyUnit(
+                  row.m_boxes
+                )}<span class="recent-kg">混${casesToKg(row.mixed_boxes)}kg / S${casesToKg(row.s_boxes)}kg / M${casesToKg(
+                  row.m_boxes
+                )}kg</span>`
+          }${
             row.ship_to ? `<br><span class="hint">送付先: ${escapeHtml(row.ship_to)}</span>` : ''
           }${
             row.desired_time_slot ? `<br><span class="hint">希望時間帯: ${escapeHtml(row.desired_time_slot)}</span>` : ''
@@ -2634,7 +2686,11 @@ async function renderAdminPage(slug) {
           if (oysterRow) {
             const content = oysterRow.no_order
               ? '発注なし'
-              : `混合 ${oysterRow.mixed_boxes}ケース\nSサイズ ${oysterRow.s_boxes}ケース\nMサイズ ${oysterRow.m_boxes}ケース`;
+              : isKgOrderStore(oysterRow.store_slug)
+              ? `Sサイズ ${casesToKg(oysterRow.s_boxes)}kg\nMサイズ ${casesToKg(oysterRow.m_boxes)}kg`
+              : `混合 ${formatCaseQtyUnit(oysterRow.mixed_boxes)}\nSサイズ ${formatCaseQtyUnit(
+                  oysterRow.s_boxes
+                )}\nMサイズ ${formatCaseQtyUnit(oysterRow.m_boxes)}`;
             printDeliverySlip(btn.dataset.storename, btn.dataset.date, content);
           }
         });
@@ -3239,9 +3295,43 @@ async function buildAndDownloadStockExcel(from, to) {
   return downloadWorkbook(wb, `牡蠣入出庫記録_${filenameLabel}.xlsx`);
 }
 
-// ケース数を表示用に整数へ丸める(端数管理はしないため、ケース単位の整数だけを扱う)。
+// ケース数をkgにする(kgで発注する店舗の分はケースの小数で保存しているので、0.1kg単位に丸める)。
+function casesToKg(cases) {
+  return Math.round((Number(cases) || 0) * KG_PER_CASE * 10) / 10;
+}
+
+// kg→ケース(kgで発注する店舗の保存用)。
+function kgToCases(kg) {
+  return (Number(kg) || 0) / KG_PER_CASE;
+}
+
+// ケース数を表示用の文字にする。ケースの整数ならこれまでどおり数字だけ("3")。
+// kgで発注する店舗の分が入って端数があるときは、端数をkgで足す("3+5kg"。1ケース未満は"5kg")。
 function formatCaseQty(cases) {
-  return String(Math.round(Number(cases) || 0));
+  const kg = casesToKg(cases);
+  const sign = kg < 0 ? '-' : '';
+  const abs = Math.abs(kg);
+  const whole = Math.floor((abs + 1e-6) / KG_PER_CASE);
+  const rest = Math.round((abs - whole * KG_PER_CASE) * 10) / 10;
+  if (rest < 0.05) return `${sign}${whole}`;
+  return whole ? `${sign}${whole}+${rest}kg` : `${sign}${rest}kg`;
+}
+
+// 単位つき("3ケース" / "3ケース+5kg" / "5kg")。unitで"CS"なども使える。
+function formatCaseQtyUnit(cases, unit = 'ケース') {
+  const t = formatCaseQty(cases);
+  if (!t.includes('kg')) return `${t}${unit}`;
+  return t.replace('+', `${unit}+`);
+}
+
+// 端数(kg)が無い=ケースの整数か。
+function isWholeCaseQty(cases) {
+  return !formatCaseQty(cases).includes('kg');
+}
+
+// 店舗ごとの数量の表示。kgで発注する店舗はkgだけ("12kg")、ほかの店舗はケース数。
+function formatOysterStoreQty(cases, storeSlug) {
+  return isKgOrderStore(storeSlug) ? `${casesToKg(cases)}kg` : formatCaseQty(cases);
 }
 
 // 牡蠣在庫の数量表示用フォーマッタ(在庫確認ページ・日別詳細ページで共通利用)。
@@ -3461,7 +3551,9 @@ async function renderOysterAllocPage() {
           r.store_slug
         )}" data-size="${size}" data-src="${src.key}" value="${split[src.supplier][size] || ''}" placeholder="0"></label>`
     ).join('');
-    return `<td><div class="alloc-qty">${size.toUpperCase()} ${formatCaseQty(qty)}ケース</div>${inputs}
+    return `<td><div class="alloc-qty">${size.toUpperCase()} ${
+      isKgOrderStore(r.store_slug) ? `${casesToKg(qty)}kg` : formatCaseQtyUnit(qty)
+    }</div>${inputs}
       <div class="alloc-raw" data-slug="${escapeHtml(r.store_slug)}" data-size="${size}"></div></td>`;
   };
   body.innerHTML = `
@@ -3513,9 +3605,11 @@ async function renderOysterAllocPage() {
         const el = body.querySelector(`.alloc-raw[data-slug="${CSS.escape(r.store_slug)}"][data-size="${size}"]`);
         if (frozen > qty) {
           over = true;
-          el.innerHTML = `<span class="msg-error">冷凍が受注(${qty})より多いです</span>`;
+          el.innerHTML = `<span class="msg-error">冷凍が受注(${formatCaseQtyUnit(qty)})より多いです</span>`;
         } else {
-          el.textContent = `生 ${qty - frozen}`;
+          el.textContent = `生 ${
+            isKgOrderStore(r.store_slug) ? `${casesToKg(qty - frozen)}kg` : formatCaseQty(qty - frozen)
+          }`;
         }
       });
     });
@@ -3902,9 +3996,9 @@ async function renderStockBalancePage() {
   // 正の値=まだ仕入れ先が記録できていない分、負の値=記録が実際の出荷より多い(入力ミスの疑い)。
   function compactDiff(mixed, s, m) {
     const parts = [];
-    if (mixed) parts.push(`混${mixed > 0 ? '+' : ''}${mixed}`);
-    if (s) parts.push(`S${s > 0 ? '+' : ''}${s}`);
-    if (m) parts.push(`M${m > 0 ? '+' : ''}${m}`);
+    if (mixed) parts.push(`混${mixed > 0 ? '+' : ''}${formatCaseQty(mixed)}`);
+    if (s) parts.push(`S${s > 0 ? '+' : ''}${formatCaseQty(s)}`);
+    if (m) parts.push(`M${m > 0 ? '+' : ''}${formatCaseQty(m)}`);
     return parts.join('/');
   }
 
@@ -4525,7 +4619,7 @@ async function renderStockBalancePage() {
           <span class="oyster-qty">混 ${formatCaseQty(balance.mixed)} / S ${formatCaseQty(balance.s)} / M ${formatCaseQty(
             balance.m
           )}</span>
-          <span class="recent-submitted">合計${Math.round(totalCases)}ケース(${Math.round(totalCases * 15)}kg)</span>
+          <span class="recent-submitted">合計${formatCaseQtyUnit(totalCases)}(${casesToKg(totalCases)}kg)</span>
           <p class="stock-forecast">${escapeHtml(forecastMsg)}</p>
         </div>
         <div class="card">
@@ -4734,9 +4828,17 @@ function renderStockOutFormPageImpl({ purpose, navKey, heading, hint, courierOnl
       <button type="button" class="bo-remove btn-plain">この仕入れ先を削除</button>
     `;
     wrapper.querySelector('.bo-supplier').value = supplier || STOCK_OUT_DEFAULT_SUPPLIER;
-    wrapper.querySelector('.bo-mixed').value = mixed || 0;
-    wrapper.querySelector('.bo-s').value = s || 0;
-    wrapper.querySelector('.bo-m').value = m || 0;
+    // 本町店のkg発注が入ると、配達分にケースの端数が出る。選択肢に無い数はその数の選択肢を足して選ぶ。
+    const setBoxSelect = (sel, v) => {
+      const val = Number(v) || 0;
+      if (![...sel.options].some((o) => Number(o.value) === val)) {
+        sel.insertAdjacentHTML('beforeend', `<option value="${val}">${escapeHtml(formatCaseQty(val))}</option>`);
+      }
+      sel.value = [...sel.options].find((o) => Number(o.value) === val).value;
+    };
+    setBoxSelect(wrapper.querySelector('.bo-mixed'), mixed);
+    setBoxSelect(wrapper.querySelector('.bo-s'), s);
+    setBoxSelect(wrapper.querySelector('.bo-m'), m);
     wrapper.querySelector('.bo-remove').addEventListener('click', () => {
       if (document.querySelectorAll('#stockOutBreakdownRows .stock-out-row').length <= 1) return; // 最低1行は残す
       wrapper.remove();
@@ -5365,16 +5467,16 @@ const STOCK_AUDIT_OP_LABELS = { INSERT: '追加', UPDATE: '変更', DELETE: '削
 function describeStockAuditRow(tableName, data) {
   if (!data) return '';
   if (tableName === 'kaki_stock_in') {
-    return `${data.in_date} 混${data.mixed_boxes}/S${data.s_boxes}/M${data.m_boxes} 仕入れ元:${escapeHtml(data.note || '(空欄)')}`;
+    return `${data.in_date} 混${formatCaseQty(data.mixed_boxes)}/S${formatCaseQty(data.s_boxes)}/M${formatCaseQty(data.m_boxes)} 仕入れ元:${escapeHtml(data.note || '(空欄)')}`;
   }
   if (tableName === 'kaki_stock_out_internal') {
     const purposeLabel = stockPurposeLabel(data.purpose);
-    return `${data.out_date} 混${data.mixed_boxes}/S${data.s_boxes}/M${data.m_boxes} ${escapeHtml(
+    return `${data.out_date} 混${formatCaseQty(data.mixed_boxes)}/S${formatCaseQty(data.s_boxes)}/M${formatCaseQty(data.m_boxes)} ${escapeHtml(
       data.supplier || '(仕入れ先未記入)'
     )}・${purposeLabel}${data.note ? '・' + escapeHtml(data.note) : ''}`;
   }
   if (tableName === 'oyster_orders') {
-    return `${data.order_date} ${escapeHtml(data.store_slug)} 混${data.mixed_boxes}/S${data.s_boxes}/M${data.m_boxes}${
+    return `${data.order_date} ${escapeHtml(data.store_slug)} 混${formatCaseQty(data.mixed_boxes)}/S${formatCaseQty(data.s_boxes)}/M${formatCaseQty(data.m_boxes)}${
       data.no_order ? '(この日は発注なし)' : ''
     }`;
   }
@@ -5560,9 +5662,9 @@ function renderOysterSummary(rows, stores, options = {}) {
       const total = mixed + s + m;
       let line = `<li><span class="recent-date">${formatDateJp(
         date
-      )}</span><span class="oyster-qty">混 ${mixed} / S ${s} / M ${m}</span><span class="recent-submitted">合計${total}CS(${
-        total * 15
-      }kg)</span></li>`;
+      )}</span><span class="oyster-qty">混 ${formatCaseQty(mixed)} / S ${formatCaseQty(s)} / M ${formatCaseQty(
+        m
+      )}</span><span class="recent-submitted">合計${formatCaseQtyUnit(total, 'CS')}(${casesToKg(total)}kg)</span></li>`;
       if (splitMode) {
         const c = sumStores(date, courierStores);
         courierGrandTotal.mixed += c.mixed;
@@ -5570,7 +5672,9 @@ function renderOysterSummary(rows, stores, options = {}) {
         courierGrandTotal.m += c.m;
         const cTotal = c.mixed + c.s + c.m;
         if (cTotal > 0) {
-          line += `<li class="courier-total"><span class="recent-date">└宅配発送分</span><span class="oyster-qty">混 ${c.mixed} / S ${c.s} / M ${c.m}</span><span class="recent-submitted">合計${cTotal}CS(${cTotal * 15}kg)</span></li>`;
+          line += `<li class="courier-total"><span class="recent-date">└宅配発送分</span><span class="oyster-qty">混 ${formatCaseQty(c.mixed)} / S ${formatCaseQty(c.s)} / M ${formatCaseQty(
+            c.m
+          )}</span><span class="recent-submitted">合計${formatCaseQtyUnit(cTotal, 'CS')}(${casesToKg(cTotal)}kg)</span></li>`;
         }
       }
       return line;
@@ -5583,11 +5687,15 @@ function renderOysterSummary(rows, stores, options = {}) {
     dates.length > 1
       ? `<div class="card grand-total-card">
           <h2>${grandHeadingLabel}(${formatDateJp(dates[0])}〜${formatDateJp(dates[dates.length - 1])})</h2>
-          <span class="oyster-qty">混 ${grandTotal.mixed} / S ${grandTotal.s} / M ${grandTotal.m}</span>
-          <span class="recent-submitted">合計${grandTotalCases}CS(${grandTotalCases * 15}kg)</span>
+          <span class="oyster-qty">混 ${formatCaseQty(grandTotal.mixed)} / S ${formatCaseQty(grandTotal.s)} / M ${formatCaseQty(
+            grandTotal.m
+          )}</span>
+          <span class="recent-submitted">合計${formatCaseQtyUnit(grandTotalCases, 'CS')}(${casesToKg(grandTotalCases)}kg)</span>
           ${
             splitMode && courierGrandTotalCases > 0
-              ? `<p class="hint">宅配発送分(配送トラックには含まれません): 混 ${courierGrandTotal.mixed} / S ${courierGrandTotal.s} / M ${courierGrandTotal.m}(合計${courierGrandTotalCases}CS/${courierGrandTotalCases * 15}kg)</p>`
+              ? `<p class="hint">宅配発送分(配送トラックには含まれません): 混 ${formatCaseQty(courierGrandTotal.mixed)} / S ${formatCaseQty(courierGrandTotal.s)} / M ${formatCaseQty(
+                  courierGrandTotal.m
+                )}(合計${formatCaseQtyUnit(courierGrandTotalCases, 'CS')}/${casesToKg(courierGrandTotalCases)}kg)</p>`
               : ''
           }
         </div>`
@@ -5602,7 +5710,11 @@ function renderOysterSummary(rows, stores, options = {}) {
           const total = (Number(r.mixed_boxes) || 0) + (Number(r.s_boxes) || 0) + (Number(r.m_boxes) || 0);
           if (!r.no_order && total === 0) return '';
           const bodyClass = r.no_order ? 'recent-body' : 'oyster-qty';
-          const body = r.no_order ? '発注なし' : `混 ${r.mixed_boxes} / S ${r.s_boxes} / M ${r.m_boxes}`;
+          const body = r.no_order
+            ? '発注なし'
+            : isKgOrderStore(st.slug)
+            ? `S ${casesToKg(r.s_boxes)}kg / M ${casesToKg(r.m_boxes)}kg`
+            : `混 ${formatCaseQty(r.mixed_boxes)} / S ${formatCaseQty(r.s_boxes)} / M ${formatCaseQty(r.m_boxes)}`;
           const courierTag = splitMode && st.shipping === 'courier' ? '<span class="courier-tag">宅配発送</span>' : '';
           const extraInfo = [];
           if (r.ship_to) extraInfo.push(`送付先: ${escapeHtml(r.ship_to)}`);
@@ -5641,6 +5753,11 @@ function renderOysterSummary(rows, stores, options = {}) {
     ${grandTotalCard}
     <div class="card">
       <h2>${dailyHeadingLabel}(1ケース=15kg)</h2>
+      ${
+        stores.some((st) => isKgOrderStore(st.slug))
+          ? '<p class="hint">本町店はkgで発注しています(拓人で小分け)。合計の端数は「+◯kg」で表示します。</p>'
+          : ''
+      }
       ${splitMode ? '<p class="hint">宅配発送分(美人罠など)は含みません。配送トラックへの積み込み量の目安にご利用ください。</p>' : ''}
       <ul class="recent-list">${dailyTotalItems}</ul>
     </div>
@@ -5710,15 +5827,23 @@ function renderOysterTable(rows, stores, options = {}) {
           if (!cell) {
             return '<td class="cell-empty">-</td><td class="cell-empty">-</td><td class="cell-empty">-</td><td class="cell-empty">-</td>';
           }
-          return `<td>${cell.mixed}</td><td>${cell.s}</td><td>${cell.m}</td><td class="subtotal">${cell.subtotal}</td>`;
+          const q = (v) => formatOysterStoreQty(v, st.slug);
+          return `<td>${q(cell.mixed)}</td><td>${q(cell.s)}</td><td>${q(cell.m)}</td><td class="subtotal">${q(
+            cell.subtotal
+          )}</td>`;
         })
         .join('');
-      return `<tr><td class="row-label">${formatDateJp(date)}</td>${cells}<td class="grand">${rowTotals[di]}</td></tr>`;
+      return `<tr><td class="row-label">${formatDateJp(date)}</td>${cells}<td class="grand">${formatCaseQty(
+        rowTotals[di]
+      )}</td></tr>`;
     })
     .join('');
 
   const footerCells = storeTotals
-    .map((t) => `<td>${t.mixed}</td><td>${t.s}</td><td>${t.m}</td><td class="subtotal">${t.subtotal}</td>`)
+    .map((t, si) => {
+      const q = (v) => formatOysterStoreQty(v, stores[si].slug);
+      return `<td>${q(t.mixed)}</td><td>${q(t.s)}</td><td>${q(t.m)}</td><td class="subtotal">${q(t.subtotal)}</td>`;
+    })
     .join('');
 
   const headerRow1 = stores.map((s) => `<th colspan="4">${escapeHtml(s.name)}</th>`).join('');
@@ -5749,11 +5874,13 @@ function renderOysterTable(rows, stores, options = {}) {
           </thead>
           <tbody>${bodyRows}</tbody>
           <tfoot>
-            <tr><td class="row-label">合計</td>${footerCells}<td class="grand">${grandTotal}</td></tr>
+            <tr><td class="row-label">合計</td>${footerCells}<td class="grand">${formatCaseQty(grandTotal)}</td></tr>
           </tfoot>
         </table>
       </div>
-      <p class="hint">数値は箱数(ケース)。1ケース=15kg。「小計」は店舗ごとのサイズ合計、右端は全店舗合計。「-」は未発注/発注なし。</p>
+      <p class="hint">数値は箱数(ケース)。1ケース=15kg。「小計」は店舗ごとのサイズ合計、右端は全店舗合計。「-」は未発注/発注なし。${
+        stores.some((st) => isKgOrderStore(st.slug)) ? '本町店はkg(拓人で小分け)。合計の端数は「+◯kg」。' : ''
+      }</p>
     </div>
     ${
       shipToNotes.length
@@ -5805,6 +5932,14 @@ function xlsxCellNum(col, row, value, styleId) {
 
 function buildOysterWorksheetXml(dates, stores, matrix, storeTotals, rowTotals, grandTotal, shipToNotes = []) {
   const merges = [];
+  // 端数(kgで発注する店舗の分)がある数は文字で書く("3+5kg")。整数はこれまでどおり数値。
+  // kgで発注する店舗の列は画面と同じくkgで書く(slugを渡したとき)。
+  const cellQ = (c, r, v, st, slug) =>
+    slug && isKgOrderStore(slug)
+      ? xlsxCellStr(c, r, `${casesToKg(v)}kg`, st)
+      : isWholeCaseQty(v)
+      ? xlsxCellNum(c, r, Math.round(Number(v) || 0), st)
+      : xlsxCellStr(c, r, formatCaseQty(v), st);
   const rowsXml = [];
 
   let col = 0;
@@ -5853,17 +5988,17 @@ function buildOysterWorksheetXml(dates, stores, matrix, storeTotals, rowTotals, 
         cells.push(xlsxCellStr(colLetter(c), rNum, '-', 0));
         c++;
       } else {
-        cells.push(xlsxCellNum(colLetter(c), rNum, cell.mixed, 0));
+        cells.push(cellQ(colLetter(c), rNum, cell.mixed, 0, st.slug));
         c++;
-        cells.push(xlsxCellNum(colLetter(c), rNum, cell.s, 0));
+        cells.push(cellQ(colLetter(c), rNum, cell.s, 0, st.slug));
         c++;
-        cells.push(xlsxCellNum(colLetter(c), rNum, cell.m, 0));
+        cells.push(cellQ(colLetter(c), rNum, cell.m, 0, st.slug));
         c++;
-        cells.push(xlsxCellNum(colLetter(c), rNum, cell.subtotal, 2));
+        cells.push(cellQ(colLetter(c), rNum, cell.subtotal, 2, st.slug));
         c++;
       }
     });
-    cells.push(xlsxCellNum(colLetter(c), rNum, rowTotals[di], 2));
+    cells.push(cellQ(colLetter(c), rNum, rowTotals[di], 2));
     rowsXml.push(`<row r="${rNum}">${cells.join('')}</row>`);
   });
 
@@ -5872,17 +6007,17 @@ function buildOysterWorksheetXml(dates, stores, matrix, storeTotals, rowTotals, 
   let fc = 0;
   fcells.push(xlsxCellStr(colLetter(fc), footerRowNum, '合計', 1));
   fc++;
-  storeTotals.forEach((t) => {
-    fcells.push(xlsxCellNum(colLetter(fc), footerRowNum, t.mixed, 1));
+  storeTotals.forEach((t, ti) => {
+    fcells.push(cellQ(colLetter(fc), footerRowNum, t.mixed, 1, stores[ti].slug));
     fc++;
-    fcells.push(xlsxCellNum(colLetter(fc), footerRowNum, t.s, 1));
+    fcells.push(cellQ(colLetter(fc), footerRowNum, t.s, 1, stores[ti].slug));
     fc++;
-    fcells.push(xlsxCellNum(colLetter(fc), footerRowNum, t.m, 1));
+    fcells.push(cellQ(colLetter(fc), footerRowNum, t.m, 1, stores[ti].slug));
     fc++;
-    fcells.push(xlsxCellNum(colLetter(fc), footerRowNum, t.subtotal, 1));
+    fcells.push(cellQ(colLetter(fc), footerRowNum, t.subtotal, 1, stores[ti].slug));
     fc++;
   });
-  fcells.push(xlsxCellNum(colLetter(fc), footerRowNum, grandTotal, 1));
+  fcells.push(cellQ(colLetter(fc), footerRowNum, grandTotal, 1));
   rowsXml.push(`<row r="${footerRowNum}">${fcells.join('')}</row>`);
 
   // 送付先メモ(通常と異なる指定分)を合計行の下に1行あけて出す。
