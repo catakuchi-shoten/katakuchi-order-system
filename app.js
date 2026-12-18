@@ -105,6 +105,102 @@ const DESIRED_ARRIVAL_EFFECTIVE_FROM = '2026-09-11';
 const WHOLESALE_ARRIVAL_EFFECTIVE_FROM = '2026-12-07';
 // 卸先の送り先: 登録済みの住所(いつもの送り先)か、別の送り先(取引先への直送など)。
 const WS_SHIP_TO_USUAL = 'いつもの送り先';
+// 卸先の「いつもの送り先」に出す住所の全文(e飛伝のお届け先の登録と同じ。2026-12-18 庄子さん「いつもの、じゃなくて住所全文」)。
+// 1つ目が既定(選ぶと ship_to は空=いつもの送り先)。2つ目以降を選んだときは、その住所を ship_to に入れる。
+// ここに無い卸先(旬楽膳・カネスエ・東海=引き取り・江田さん=自社配送)は今までどおり「いつもの送り先(登録の住所)」。
+const WS_SHIP_ADDRESSES = {
+  "w-houryou": [
+    "〒033-0134 青森県三沢市大津4-12-299 有限会社ほうりょう 髙橋 宏之 様 TEL 0176542313",
+    "〒033-0001 青森県三沢市中央町2-3-34 アイムビル2F ほうりょう本店 TEL 0176516168",
+    "〒033-0001 青森県三沢市中央町1-1-11 ちょい飲みと牡蠣 たかはし 髙橋 宏之 様 TEL 07085774442"
+  ],
+  "w-ashimoka": [
+    "〒651-2304 兵庫県神戸市西区神出町小束野30-17 楽農生活センターレストラン棟 FiveCountryCafe（株式会社ashimoka） TEL 08062166925"
+  ],
+  "w-inthesoup": [
+    "〒605-0075 京都府京都市東山区中之町200 カモガワビル9F-2 in the Soup. TEL 0755613941"
+  ],
+  "w-izukogen": [
+    "〒414-0002 静岡県伊東市湯川571-19 伊東マリンタウン内 伊豆高原ビール 伊東マリンタウン店 TEL 0557389000"
+  ],
+  "w-osteria32": [
+    "〒583-0872 大阪府羽曳野市はびきの4-21-13 osteria32 松崎 光春 様 TEL 09083818526"
+  ],
+  "w-soma": [
+    "〒600-8015 京都府京都市下京区美濃屋町177 SOMA TEL 0757088773"
+  ],
+  "w-yourgurt": [
+    "〒501-0216 岐阜県瑞穂市生津天王町1-103 your,GURT&GRANOLA 道家 様 TEL 0582603338"
+  ],
+  "w-tsurumai": [
+    "〒466-0064 愛知県名古屋市昭和区鶴舞2-1-6 美人罠 カスガヤマサキ 様 TEL 08056900079"
+  ],
+  "w-acecafe": [
+    "〒604-8001 京都府京都市中京区上大阪町521 京都エンパイヤビル10階 Acecafe TEL 0752410009"
+  ],
+  "w-nicolo": [
+    "〒260-0027 千葉県千葉市中央区新田町11-14 Uビル2F BISTRO ITALIAN NICOLO TEL 0432164249"
+  ],
+  "w-romero": [
+    "〒260-0033 千葉県千葉市中央区春日2-19-1 MS-90 1F イタリアンサカバ ロメロ TEL 0433067351"
+  ],
+  "w-patata": [
+    "〒277-0084 千葉県柏市新柏1-13-11 カフェ＆パーティ パタータ TEL 0471662383"
+  ],
+  "w-pierrot": [
+    "〒276-0029 千葉県八千代市村上南3-8-10 ビストロピエロ TEL 0474807525"
+  ],
+  "w-mxn4z607": [
+    "〒894-0034 鹿児島県奄美市名瀬入舟町5-1 株式会社 呑みんちゅ TEL 08081639749"
+  ]
+};
+// TASSO(開沼様)は本人宛ての登録が無い=直送先4店から選ぶ(どれを選んでも ship_to にその住所が入る)。
+const WS_DIRECT_SHIP_ADDRESSES = {
+  "w-tasso": [
+    "〒276-0029 千葉県八千代市村上南3-8-10 ビストロピエロ TEL 0474807525",
+    "〒260-0027 千葉県千葉市中央区新田町11-14 Uビル2F BISTRO ITALIAN NICOLO TEL 0432164249",
+    "〒260-0033 千葉県千葉市中央区春日2-19-1 MS-90 1F イタリアンサカバ ロメロ TEL 0433067351",
+    "〒277-0084 千葉県柏市新柏1-13-11 カフェ＆パーティ パタータ TEL 0471662383"
+  ],
+  "w-kainuma": [
+    "〒276-0029 千葉県八千代市村上南3-8-10 ビストロピエロ TEL 0474807525",
+    "〒260-0027 千葉県千葉市中央区新田町11-14 Uビル2F BISTRO ITALIAN NICOLO TEL 0432164249",
+    "〒260-0033 千葉県千葉市中央区春日2-19-1 MS-90 1F イタリアンサカバ ロメロ TEL 0433067351",
+    "〒277-0084 千葉県柏市新柏1-13-11 カフェ＆パーティ パタータ TEL 0471662383"
+  ]
+};
+
+// 送り先プルダウンの選択肢。value: usual=いつもの送り先 / addr:N=住所N(ship_toに住所を入れる) / other=別の送り先。
+function wsShipChoices(slug) {
+  const usual = WS_SHIP_ADDRESSES[slug] || [];
+  const direct = WS_DIRECT_SHIP_ADDRESSES[slug] || [];
+  if (direct.length) return direct.map((a, i) => ({ value: `addr:${i}`, label: `直送：${a}`, address: a }));
+  if (!usual.length) return [{ value: 'usual', label: `${WS_SHIP_TO_USUAL}(登録の住所)`, address: '' }];
+  return usual.map((a, i) => (i === 0 ? { value: 'usual', label: a, address: '' } : { value: `addr:${i}`, label: a, address: a }));
+}
+function wsShipOptionsHtml(slug, shipTo) {
+  const choices = wsShipChoices(slug);
+  const hit = choices.find((c) => c.address && c.address === shipTo);
+  const selected = hit ? hit.value : shipTo ? 'other' : choices[0].value;
+  return (
+    choices
+      .map((c) => `<option value="${escapeHtml(c.value)}"${c.value === selected ? ' selected' : ''}>${escapeHtml(c.label)}</option>`)
+      .join('') +
+    `<option value="other"${selected === 'other' ? ' selected' : ''}>別の送り先(取引先への直送など)</option>`
+  );
+}
+// プルダウンの値から ship_to を求める('' = いつもの送り先 / null = 別の送り先なのに未記入)。
+function wsShipToFromMode(slug, mode, other) {
+  if (mode === 'other') return other || null;
+  const c = wsShipChoices(slug).find((x) => x.value === mode);
+  return c ? c.address : '';
+}
+// 注文内容の文字列に出す送り先(いつもの送り先も住所の全文で出す)。
+function wsShipToLabel(slug, shipTo) {
+  if (shipTo) return shipTo;
+  const usual = WS_SHIP_ADDRESSES[slug] || [];
+  return usual.length ? usual[0] : WS_SHIP_TO_USUAL;
+}
 
 // oyster_ordersの1行から、実際にこの冷凍庫から牡蠣が出た日(発送日)を求める。
 // DESIRED_ARRIVAL_EFFECTIVE_FROM以降のDESIRED_ARRIVAL_STORE_SLUGS対象店舗は、order_date
@@ -572,10 +668,8 @@ const PRODUCT_DEFS = {
           </div>
           <div class="field">
             <label for="${id}-shiptoMode">送り先</label>
-            <select id="${id}-shiptoMode">
-              <option value="usual">${WS_SHIP_TO_USUAL}(登録の住所)</option>
-              <option value="other">別の送り先(取引先への直送など)</option>
-            </select>
+            <select id="${id}-shiptoMode"></select>
+            <p class="hint" id="${id}-shiptoAddr" style="margin:6px 0 0;white-space:normal"></p>
             <textarea id="${id}-shiptoOther" rows="3" style="display:none;margin-top:6px"
               placeholder="お名前(店名)・郵便番号・住所・電話番号"></textarea>
           </div>
@@ -621,7 +715,10 @@ const PRODUCT_DEFS = {
       // ①配送希望日の枠の中に、希望時間帯・送り先を並べる。
       dateField.append(deliveryEl);
       deliveryEl.dataset.enabled = store && store.customer ? '1' : '';
+      deliveryEl.dataset.slug = (store && store.slug) || '';
+      document.getElementById(`${id}-shiptoMode`).innerHTML = wsShipOptionsHtml(deliveryEl.dataset.slug, '');
       document.getElementById(`${id}-shiptoMode`).addEventListener('change', () => wsRefreshShipTo(id));
+      wsRefreshShipTo(id);
       wsSetUsual(id, (store && store.usualItems) || [], 'いつもの商品');
       wsRefreshProductOptions(id);
       productEl.addEventListener('change', () => {
@@ -896,7 +993,7 @@ function wholesaleContentText(items, note, delivery) {
   });
   if (delivery && delivery.enabled) {
     lines.push(`希望時間帯: ${delivery.desiredTimeSlot || '指定なし'}`);
-    lines.push(`送り先: ${delivery.shipTo || WS_SHIP_TO_USUAL}`);
+    lines.push(`送り先: ${wsShipToLabel(delivery.slug, delivery.shipTo)}`);
   }
   if (note) lines.push(`備考: ${note}`);
   return lines.join('\n');
@@ -904,21 +1001,29 @@ function wholesaleContentText(items, note, delivery) {
 
 // 卸先の希望時間帯・送り先の入力欄(宅配で送る卸先だけ表示)。
 function wsRefreshShipTo(id) {
-  const other = document.getElementById(`${id}-shiptoMode`).value === 'other';
+  const sel = document.getElementById(`${id}-shiptoMode`);
+  const other = sel.value === 'other';
   document.getElementById(`${id}-shiptoOther`).style.display = other ? '' : 'none';
+  // プルダウンでは長い住所が切れるので、選んだ住所の全文を下に出す。
+  const opt = sel.options[sel.selectedIndex];
+  const label = opt ? opt.textContent : '';
+  document.getElementById(`${id}-shiptoAddr`).textContent = !other && /〒/.test(label) ? label : '';
 }
 
 // 戻り値の shipTo: ''=いつもの送り先 / 文字列=別の送り先 / null=別の送り先を選んだのに未記入。
 function wsReadDelivery(id) {
-  const enabled = document.getElementById(`${id}-delivery`).dataset.enabled === '1';
-  if (!enabled) return { enabled: false, desiredTimeSlot: '', shipTo: '' };
+  const deliveryEl = document.getElementById(`${id}-delivery`);
+  const enabled = deliveryEl.dataset.enabled === '1';
+  const slug = deliveryEl.dataset.slug || '';
+  if (!enabled) return { enabled: false, desiredTimeSlot: '', shipTo: '', slug };
   const slot = document.getElementById(`${id}-timeslot`).value;
   const mode = document.getElementById(`${id}-shiptoMode`).value;
   const other = document.getElementById(`${id}-shiptoOther`).value.trim();
   return {
     enabled: true,
     desiredTimeSlot: slot && slot !== '指定なし' ? slot : '',
-    shipTo: mode === 'other' ? other || null : '',
+    shipTo: wsShipToFromMode(slug, mode, other),
+    slug,
   };
 }
 
@@ -926,7 +1031,8 @@ function wsFillDelivery(id, row) {
   const slot = (row && row.desired_time_slot) || '指定なし';
   const shipTo = (row && row.ship_to) || '';
   document.getElementById(`${id}-timeslot`).value = TIME_SLOT_OPTIONS.includes(slot) ? slot : '指定なし';
-  document.getElementById(`${id}-shiptoMode`).value = shipTo ? 'other' : 'usual';
+  const slug = document.getElementById(`${id}-delivery`).dataset.slug || '';
+  document.getElementById(`${id}-shiptoMode`).innerHTML = wsShipOptionsHtml(slug, shipTo);
   document.getElementById(`${id}-shiptoOther`).value = shipTo;
   wsRefreshShipTo(id);
 }
@@ -969,7 +1075,7 @@ function mergeWholesaleRows(rows) {
     });
     if (isCustomer) {
       lines.push(`希望時間帯: ${slots.join('／')}`);
-      lines.push(`送り先: ${shipTos.join('／')}`);
+      lines.push(`送り先: ${shipTos.map((t) => (t === WS_SHIP_TO_USUAL ? wsShipToLabel(list[0].store_slug, '') : t)).join('／')}`);
     }
     notes.forEach((n) => lines.push(`備考: ${n}`));
     const allConfirmed = list.every((r) => r.confirmed_at);
@@ -1140,6 +1246,7 @@ function mountWholesaleSection(container, store, options = {}) {
   function editorHtml(r) {
     const slot = r.desired_time_slot || '指定なし';
     const shipTo = r.ship_to || '';
+    const shipOtherShown = !!shipTo && !wsShipChoices(store.slug).some((c) => c.address && c.address === shipTo);
     const products = editableProducts(r.order_date);
     return `<div class="ws-editor" data-id="${r.id}">
         <p class="ws-editor-title">✎ この注文を修正しています</p>
@@ -1169,12 +1276,10 @@ function mountWholesaleSection(container, store, options = {}) {
               </div>
               <div class="field">
                 <label>送り先</label>
-                <select class="js-ed-shipmode">
-                  <option value="usual"${shipTo ? '' : ' selected'}>${WS_SHIP_TO_USUAL}(登録の住所)</option>
-                  <option value="other"${shipTo ? ' selected' : ''}>別の送り先(取引先への直送など)</option>
-                </select>
-                <textarea class="js-ed-shipother" rows="3" style="${shipTo ? '' : 'display:none;'}margin-top:6px"
-                  placeholder="お名前(店名)・郵便番号・住所・電話番号">${escapeHtml(shipTo)}</textarea>
+                <select class="js-ed-shipmode">${wsShipOptionsHtml(store.slug, shipTo)}</select>
+                <p class="hint js-ed-shipaddr" style="margin:6px 0 0;white-space:normal"></p>
+                <textarea class="js-ed-shipother" rows="3" style="${shipOtherShown ? '' : 'display:none;'}margin-top:6px"
+                  placeholder="お名前(店名)・郵便番号・住所・電話番号">${escapeHtml(shipOtherShown ? shipTo : '')}</textarea>
               </div>`
             : ''
         }
@@ -1204,9 +1309,16 @@ function mountWholesaleSection(container, store, options = {}) {
     });
     const shipMode = ed.querySelector('.js-ed-shipmode');
     if (shipMode)
-      shipMode.addEventListener('change', () => {
+    {
+      const refreshShip = () => {
         ed.querySelector('.js-ed-shipother').style.display = shipMode.value === 'other' ? '' : 'none';
-      });
+        const opt = shipMode.options[shipMode.selectedIndex];
+        const label = opt ? opt.textContent : '';
+        ed.querySelector('.js-ed-shipaddr').textContent = shipMode.value !== 'other' && /〒/.test(label) ? label : '';
+      };
+      shipMode.addEventListener('change', refreshShip);
+      refreshShip();
+    }
     ed.querySelector('.js-ed-add').addEventListener('click', () => {
       const code = ed.querySelector('.js-ed-product').value;
       const qtyEl = ed.querySelector('.js-ed-addqty');
@@ -1253,7 +1365,12 @@ function mountWholesaleSection(container, store, options = {}) {
       const mode = ed.querySelector('.js-ed-shipmode').value;
       const other = ed.querySelector('.js-ed-shipother').value.trim();
       if (mode === 'other' && !other) return showErr('別の送り先のお名前・住所・電話番号を入れてください。');
-      delivery = { enabled: true, desiredTimeSlot: slot && slot !== '指定なし' ? slot : '', shipTo: mode === 'other' ? other : '' };
+      delivery = {
+        enabled: true,
+        desiredTimeSlot: slot && slot !== '指定なし' ? slot : '',
+        shipTo: wsShipToFromMode(store.slug, mode, other) || '',
+        slug: store.slug,
+      };
     }
     const content = wholesaleContentText(items, note, delivery);
     if (date === before.order_date && content === (before.content || '')) {
