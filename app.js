@@ -340,6 +340,24 @@ function computeDeadline(dateStr, def, extraDays) {
   return d;
 }
 
+// 送り状番号(定例が送り状を出したあとに wholesale_orders.tracking へ書く)。注文履歴に番号と追跡のリンクを出す。
+const TRACKING_CARRIERS = {
+  sagawa: { label: '佐川急便', url: (no) => `https://k2k.sagawa-exp.co.jp/p/web/okurijosearch.do?okurijoNo=${encodeURIComponent(no)}` },
+  yamato: { label: 'ヤマト運輸', url: (no) => `https://toi.kuronekoyamato.co.jp/cgi-bin/tneko?number00=1&number01=${encodeURIComponent(no)}` },
+};
+
+function wsTrackingHtml(tracking) {
+  const list = (Array.isArray(tracking) ? tracking : []).filter((t) => t && t.no && TRACKING_CARRIERS[t.carrier]);
+  if (!list.length) return '';
+  return `<div class="ws-tracking">${list
+    .map((t) => {
+      const c = TRACKING_CARRIERS[t.carrier];
+      return `<p class="ws-tracking-row">🚚 発送しました：${escapeHtml(c.label)} 送り状番号 <strong>${escapeHtml(t.no)}</strong>
+        <a href="${escapeHtml(c.url(t.no))}" target="_blank" rel="noopener">配送状況を見る</a></p>`;
+    })
+    .join('')}</div>`;
+}
+
 // 商品ごとの締切(ITEM_DEADLINE_RULES の卸先だけ)。無い卸先は null。
 function itemDeadline(dateStr, storeSlug, code) {
   const r = ITEM_DEADLINE_RULES[storeSlug];
@@ -1502,7 +1520,7 @@ function mountWholesaleSection(container, store, options = {}) {
             ${
               isEditing
                 ? editorHtml(r)
-                : `${status}${note}<div class="ws-history-body">${escapeHtml(r.content).replace(/\n/g, '<br>')}</div>${actions}`
+                : `${status}${wsTrackingHtml(r.tracking)}${note}<div class="ws-history-body">${escapeHtml(r.content).replace(/\n/g, '<br>')}</div>${actions}`
             }
           </li>`;
       })
