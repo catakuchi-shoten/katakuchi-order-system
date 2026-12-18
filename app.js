@@ -315,8 +315,48 @@ function extraTransitDays(category, storeSlug) {
   return category === 'wholesale' ? WHOLESALE_EXTRA_TRANSIT_DAYS[storeSlug] || 0 : 0;
 }
 
+// 2026-12-18 庄子さん: 商品によって締切が違う卸先。
+// ほうりょう＝生牡蠣(拓人の発送)は前日 9:00(土日祝を除く)、ピザ生地・白身・冷凍牡蠣(工場の発送)は前々日 12:00(土日祝も数える)。
+// 日付の締切は2つの遅いほう。商品ごとの締切を過ぎた商品は、プルダウンに出さず発注もできない。
+const ITEM_DEADLINE_RULES = {
+  'w-houryou': {
+    late: { codes: ['raw_s', 'raw_mixed'], deadlineDaysBefore: 1, deadlineHour: 9, deadlineMinute: 0, skipNonBusinessDays: true },
+    early: { deadlineDaysBefore: 2, deadlineHour: 12, deadlineMinute: 0, skipNonBusinessDays: false },
+    label: '生牡蠣＝前日 9:00(土日祝を除く)／ピザ生地・白身・冷凍牡蠣＝前々日 12:00',
+  },
+};
+
+function computeDeadline(dateStr, def, extraDays) {
+  const d = new Date(dateStr + 'T00:00:00');
+  d.setDate(d.getDate() - (extraDays || 0));
+  let remaining = def.deadlineDaysBefore || 1;
+  while (remaining > 0) {
+    d.setDate(d.getDate() - 1);
+    if (!def.skipNonBusinessDays || isBusinessDay(d)) {
+      remaining--;
+    }
+  }
+  d.setHours(def.deadlineHour, def.deadlineMinute || 0, 0, 0);
+  return d;
+}
+
+// 商品ごとの締切(ITEM_DEADLINE_RULES の卸先だけ)。無い卸先は null。
+function itemDeadline(dateStr, storeSlug, code) {
+  const r = ITEM_DEADLINE_RULES[storeSlug];
+  if (!r || !dateStr) return null;
+  return computeDeadline(dateStr, r.late.codes.includes(code) ? r.late : r.early, 0);
+}
+
+function isItemPastDeadline(dateStr, storeSlug, code) {
+  const d = itemDeadline(dateStr, storeSlug, code);
+  return !!d && new Date() >= d;
+}
+
 // 店舗+カテゴリの締切の決まり(何日前・何時何分・土日祝を飛ばすか・表示用ラベル)。
 function deadlineRule(category, storeSlug) {
+  if (category === 'wholesale' && ITEM_DEADLINE_RULES[storeSlug]) {
+    return { ...PRODUCT_DEFS.wholesale, deadlineLabel: ITEM_DEADLINE_RULES[storeSlug].label };
+  }
   if (category === 'oyster' && storeSlug && !COURIER_STORE_SLUGS.has(storeSlug)) return TRUCK_OYSTER_DEADLINE_RULE;
   const extra = extraTransitDays(category, storeSlug);
   if (extra) {
@@ -329,6 +369,12 @@ function deadlineRule(category, storeSlug) {
 }
 
 function orderDeadline(dateStr, category, storeSlug) {
+  const itemRule = category === 'wholesale' && ITEM_DEADLINE_RULES[storeSlug];
+  if (itemRule) {
+    const a = computeDeadline(dateStr, itemRule.late, 0);
+    const b = computeDeadline(dateStr, itemRule.early, 0);
+    return a > b ? a : b;
+  }
   const def = deadlineRule(category, storeSlug);
   const d = new Date(dateStr + 'T00:00:00');
   d.setDate(d.getDate() - extraTransitDays(category, storeSlug));
@@ -770,6 +816,17 @@ const PRODUCT_DEFS = {
       }
       const items = wsCartItems(id);
       if (!items.length) fail('商品を選んで数量を入れ、「注文に追加」を押してください。');
+      {
+        const dateVal = document.getElementById(`${id}-date`).value;
+        const slug = (document.getElementById(`${id}-delivery`) || {}).dataset?.slug;
+        if (slug && document.getElementById(`${id}-fields`).dataset.bypass !== '1') {
+          const late = items.filter((it) => isItemPastDeadline(dateVal, slug, it.code));
+          if (late.length) {
+            const names = late.map((it) => (WHOLESALE_PRODUCTS.find((x) => x.code === it.code) || {}).name || it.code);
+            fail(`${names.join('・')}は、この配送日の締切(${ITEM_DEADLINE_RULES[slug].label})を過ぎています。注文内容から外すか、別の日を選んでください。`);
+          }
+        }
+      }
       const boxes = { mixed: 0, s: 0, m: 0 };
       items.forEach((it) => {
         const p = WHOLESALE_PRODUCTS.find((x) => x.code === it.code);
@@ -881,6 +938,8 @@ function wsIsSuspended(id, code) {
   if (p && p.stock && document.getElementById(`${id}-cart`).dataset.allowStock !== '1') return true;
   if (p && p.stock && wsStockRemaining(id, p.stock) === 0) return true;
   const dateVal = document.getElementById(`${id}-date`).value;
+  const slug = (document.getElementById(`${id}-delivery`) || {}).dataset?.slug;
+  if (p && dateVal && slug && document.getElementById(`${id}-fields`).dataset.bypass !== '1' && isItemPastDeadline(dateVal, slug, p.code)) return true;
   return !!p && p.stock === 'mixed' && !!dateVal && dateVal >= MIXED_SUSPENDED_FROM;
 }
 
@@ -1226,6 +1285,7 @@ function mountWholesaleSection(container, store, options = {}) {
       if (p.suspended) return false;
       if (p.stock && !isCustomer) return false;
       if (p.stock === 'mixed' && orderDate >= MIXED_SUSPENDED_FROM) return false;
+      if (!bypassLock && isItemPastDeadline(orderDate, store.slug, p.code)) return false;
       return true;
     });
   }
