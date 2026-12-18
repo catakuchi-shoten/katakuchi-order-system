@@ -316,13 +316,13 @@ function extraTransitDays(category, storeSlug) {
 }
 
 // 2026-12-18 庄子さん: 商品によって締切が違う卸先。
-// ほうりょう＝生牡蠣(拓人の発送)は前日 9:00(土日祝を除く)、ピザ生地・白身・冷凍牡蠣(工場の発送)は前々日 12:00(土日祝も数える)。
+// ほうりょう＝生牡蠣(拓人の発送)は前日 9:00(土日祝も)、ピザ生地・白身・冷凍牡蠣(工場の発送)は前の営業日 9:00(土日祝を除く)。
 // 日付の締切は2つの遅いほう。商品ごとの締切を過ぎた商品は、プルダウンに出さず発注もできない。
 const ITEM_DEADLINE_RULES = {
   'w-houryou': {
-    late: { codes: ['raw_s', 'raw_mixed'], deadlineDaysBefore: 1, deadlineHour: 9, deadlineMinute: 0, skipNonBusinessDays: true },
-    early: { deadlineDaysBefore: 2, deadlineHour: 12, deadlineMinute: 0, skipNonBusinessDays: false },
-    label: '生牡蠣＝前日 9:00(土日祝を除く)／ピザ生地・白身・冷凍牡蠣＝前々日 12:00',
+    late: { codes: ['raw_s', 'raw_mixed'], deadlineDaysBefore: 1, deadlineHour: 9, deadlineMinute: 0, skipNonBusinessDays: false },
+    early: { deadlineDaysBefore: 1, deadlineHour: 9, deadlineMinute: 0, skipNonBusinessDays: true },
+    label: '生牡蠣＝前日 9:00(土日祝も)／ピザ生地・白身・冷凍牡蠣＝前の営業日 9:00(土日祝を除く)',
   },
 };
 
